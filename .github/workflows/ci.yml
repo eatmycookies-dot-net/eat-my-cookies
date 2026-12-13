@@ -1,0 +1,96 @@
+name: CI
+
+# Deterministic coverage only — no live sites, no VPN, no geo dependence. Everything in
+# this workflow must be reproducible on any runner, because this is what gates merges.
+#
+# Live-site validation deliberately stays in e2e-weekly.yml. Geo-gating and bot-blocking
+# make it legitimately red some weeks, and a gate that is red for reasons nobody can fix
+# teaches people to ignore CI. That is not hypothetical here: the 11 notice-only cases in
+# tests/e2e-platform-fixtures.js were red from the day they landed (2026-06-20) until
+# 2026-12-13, because that suite was in no automated path at all — not `npm test`, not
+# `npm run test:all`, not any workflow. Nothing was ever going to surface them.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: {}
+
+concurrency:
+  # Unlike the weekly run, a superseded push has nothing worth finishing.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Unit, static and repo checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Static checks
+        run: npm run test:static
+
+      - name: Public repo hygiene
+        run: npm run check:hygiene
+
+      - name: Support-matrix drift
+        run: npm run check:support-drift
+
+      - name: Fixture provenance
+        # Provenance only. The vendor comparison needs network and reports third-party
+        # drift, which is a "go and look" signal rather than a reason to block a merge —
+        # that runs weekly instead (see e2e-weekly.yml).
+        run: npm run check:fixture-drift -- --offline
+
+      - name: Build
+        run: npm run build
+
+  fixtures:
+    name: Offline fixture e2e
+    # Pinned, NOT ubuntu-latest, and deliberately so. On 2026-12-08 the weekly run failed
+    # with "Playwright does not support chromium on ubuntu26.04-x64": GitHub moved
+    # ubuntu-latest to 26.04 while the lockfile held Playwright 1.59.1, which only knew
+    # distros up to 24.04. Playwright is now on 1.66.0, which does support 26.04, so this
+    # would pass either way today — but a merge gate must not be breakable by an upstream
+    # image bump that has nothing to do with the change being reviewed. e2e-weekly.yml
+    # stays on ubuntu-latest and acts as the canary for the next such mismatch.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      # Both suites serve local fixtures to a real unpacked extension under real
+      # hostnames via request interception. No network, no live sites.
+      - name: Platform consent fixtures
+        run: npm run test:e2e:platforms
+        env:
+          CI: 'true'
+
+      - name: OneTrust reload-loop fixtures
+        run: npm run test:e2e:onetrust-reload
+        env:
+          CI: 'true'
