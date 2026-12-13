@@ -15,6 +15,7 @@
     "check:hygiene": "node scripts/check-public-hygiene.mjs",
     "check:hygiene:staged": "node scripts/check-public-hygiene.mjs --staged",
     "check:support-drift": "node scripts/check-support-drift.mjs",
+    "check:fixture-drift": "node scripts/check-fixture-drift.mjs",
     "hooks:install": "node scripts/install-git-hooks.mjs",
     "version:patch": "node scripts/version.mjs patch",
     "version:minor": "node scripts/version.mjs minor",

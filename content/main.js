@@ -84,6 +84,23 @@ let siteSpecificFlowLock = null;
 let shopifyWatchStarted = false;
 let osanoWatchStarted = false;
 let lateDomWatchStarted = false;
+const WATCH_COALESCE_MS = 250;
+const WATCH_ATTRIBUTE_FILTER = ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal'];
+// In-memory mirror of the manual-consent marker. The late/Osano/Shopify/site-specific
+// watchers consult the marker on every (coalesced) DOM mutation for up to 120 s, so a
+// chrome.storage.local.get — plus a remove() write — per call was hundreds of storage
+// round-trips per second on busy pages. The storage value stays the source of truth
+// (other tabs/frames set it); this cache is loaded once and kept current through
+// chrome.storage.onChanged.
+let manualConsentMarkerCache; // undefined = not loaded yet, null = absent
+let manualConsentMarkerLoad = null;
+try {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, MANUAL_CONSENT_OPEN_KEY)) {
+      manualConsentMarkerCache = changes[MANUAL_CONSENT_OPEN_KEY].newValue ?? null;
+    }
+  });
+} catch (_) {}
 let bloombergCcpaBridgeInstalled = false;
 let bloombergCcpaWatchToken = 0;
 let bloombergCcpaManualOpenUntil = 0;
@@ -1162,18 +1179,20 @@ const CURRENT_PAGE_LOAD_ID = `${Date.now()}:${Math.random().toString(36).slice(2
 
 async function markManualConsentOpen(target) {
   try {
-    await chrome.storage.local.set({
-      [MANUAL_CONSENT_OPEN_KEY]: {
-        site,
-        timestamp: Date.now(),
-        url: location.href,
-        pageLoadId: CURRENT_PAGE_LOAD_ID,
-        target: (target.textContent || target.getAttribute?.('aria-label') || target.getAttribute?.('title') || target.getAttribute?.('href') || '')
-          .trim()
-          .replace(/\s+/g, ' ')
-          .slice(0, 120),
-      },
-    });
+    const marker = {
+      site,
+      timestamp: Date.now(),
+      url: location.href,
+      pageLoadId: CURRENT_PAGE_LOAD_ID,
+      target: (target.textContent || target.getAttribute?.('aria-label') || target.getAttribute?.('title') || target.getAttribute?.('href') || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 120),
+    };
+    // Update the in-memory mirror first so a watcher tick racing the storage write
+    // already sees the suppression.
+    manualConsentMarkerCache = marker;
+    await chrome.storage.local.set({ [MANUAL_CONSENT_OPEN_KEY]: marker });
     // Proactive self-cleanup so the stored marker doesn't linger and look
     // like it's still active in storage inspection long after it has
     // stopped actually suppressing anything — it otherwise only gets
@@ -1192,12 +1211,29 @@ async function markManualConsentOpen(target) {
   } catch (_) {}
 }
 
+async function readManualConsentMarker() {
+  if (manualConsentMarkerCache !== undefined) return manualConsentMarkerCache;
+  manualConsentMarkerLoad ??= chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null })
+    .then((result) => {
+      if (manualConsentMarkerCache === undefined) manualConsentMarkerCache = result?.[MANUAL_CONSENT_OPEN_KEY] ?? null;
+      return manualConsentMarkerCache;
+    })
+    .catch(() => null)
+    .finally(() => { manualConsentMarkerLoad = null; });
+  return manualConsentMarkerLoad;
+}
+
+async function clearStaleManualConsentMarker() {
+  manualConsentMarkerCache = null;
+  await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
+}
+
 async function isManualConsentOpenSuppressed(host = site) {
   try {
-    const result = await chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null });
-    const payload = result?.[MANUAL_CONSENT_OPEN_KEY];
-    if (!payload?.timestamp) {
-      await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
+    const payload = await readManualConsentMarker();
+    if (!payload) return false;
+    if (!payload.timestamp) {
+      await clearStaleManualConsentMarker();
       return false;
     }
     // A page load/reload since the marker was set is proof the manually
@@ -1205,7 +1241,7 @@ async function isManualConsentOpenSuppressed(host = site) {
     // so there's no reason to keep waiting out the rest of the window.
     const markerPredatesThisPageLoad = payload.pageLoadId && payload.pageLoadId !== CURRENT_PAGE_LOAD_ID;
     if (markerPredatesThisPageLoad || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
-      await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
+      await clearStaleManualConsentMarker();
       return false;
     }
     return !payload.site || payload.site === host || payload.site === site;
@@ -1288,15 +1324,16 @@ function scheduleDynamicSiteSpecificWatch() {
     }
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     siteSpecificWatchStarted = false;
@@ -1496,6 +1533,18 @@ function scheduleShopifyWatch(prefs) {
 
   const tryHandle = async () => {
     if (stopped || running) return;
+    // Claim the guard before the first await: otherwise every mutation that lands while
+    // the suppression check is in flight passes the check above and several handler
+    // runs start concurrently.
+    running = true;
+    try {
+      await tryHandleOnce();
+    } finally {
+      running = false;
+    }
+  };
+
+  const tryHandleOnce = async () => {
     if (await isManualConsentOpenSuppressed()) {
       stop();
       return;
@@ -1516,24 +1565,20 @@ function scheduleShopifyWatch(prefs) {
       stop();
       return;
     }
-    running = true;
-    try {
-      const handled = await handleShopifyBanner(prefs);
-      if (handled) stop();
-    } finally {
-      running = false;
-    }
+    const handled = await handleShopifyBanner(prefs);
+    if (handled) stop();
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     shopifyWatchStarted = false;
@@ -1559,6 +1604,18 @@ function scheduleOsanoWatch(prefs) {
 
   const tryHandle = async () => {
     if (stopped || running) return;
+    // Claim the guard before the first await: otherwise every mutation that lands while
+    // the suppression check is in flight passes the check above and several handler
+    // runs start concurrently.
+    running = true;
+    try {
+      await tryHandleOnce();
+    } finally {
+      running = false;
+    }
+  };
+
+  const tryHandleOnce = async () => {
     if (await isManualConsentOpenSuppressed()) {
       stop();
       return;
@@ -1581,30 +1638,26 @@ function scheduleOsanoWatch(prefs) {
     }
     if (!hasVisibleOsanoSurface()) return;
 
-    running = true;
-    try {
-      const result = await runDOMHandler(prefs);
-      if (!result) return;
-      if (result.preHandled) {
-        stop();
-        return;
-      }
-      await reportDomResult(result, prefs);
+    const result = await runDOMHandler(prefs);
+    if (!result) return;
+    if (result.preHandled) {
       stop();
-    } finally {
-      running = false;
+      return;
     }
+    await reportDomResult(result, prefs);
+    stop();
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     osanoWatchStarted = false;
@@ -1631,6 +1684,18 @@ function scheduleLateDomWatch(prefs) {
 
   const tryHandle = async () => {
     if (stopped || running) return;
+    // Claim the guard before the first await: otherwise every mutation that lands while
+    // the suppression check is in flight passes the check above and several handler
+    // runs start concurrently.
+    running = true;
+    try {
+      await tryHandleOnce();
+    } finally {
+      running = false;
+    }
+  };
+
+  const tryHandleOnce = async () => {
     if (await isManualConsentOpenSuppressed()) {
       stop();
       return;
@@ -1651,36 +1716,31 @@ function scheduleLateDomWatch(prefs) {
       stop();
       return;
     }
-
-    running = true;
-    try {
-      if (await handleSiteSpecificFlow({}, prefs)) {
-        stop();
-        return;
-      }
-
-      const result = await runDOMHandler(prefs);
-      if (!result) return;
-      if (result.preHandled) {
-        stop();
-        return;
-      }
-      await reportDomResult(result, prefs);
+    if (await handleSiteSpecificFlow({}, prefs)) {
       stop();
-    } finally {
-      running = false;
+      return;
     }
+
+    const result = await runDOMHandler(prefs);
+    if (!result) return;
+    if (result.preHandled) {
+      stop();
+      return;
+    }
+    await reportDomResult(result, prefs);
+    stop();
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     lateDomWatchStarted = false;
@@ -1691,6 +1751,26 @@ function scheduleLateDomWatch(prefs) {
     setTimeout(() => { void tryHandle(); }, ms);
   }
   setTimeout(() => stop(), 35000);
+}
+
+// Shared by the post-bootstrap MutationObserver watchers. These run on every page for
+// 15–120 s; on busy pages (ads, carousels, React re-renders) the raw mutation stream is
+// hundreds of callbacks per second. Coalesce to at most one call per WATCH_COALESCE_MS
+// with the trailing call guaranteed (a mutation during the wait is covered by the
+// pending timer), and only observe attributes that can actually show/hide a banner
+// (WATCH_COALESCE_MS / WATCH_ATTRIBUTE_FILTER are declared with the other watch state).
+function coalesceWatchCallback(fn, waitMs = WATCH_COALESCE_MS) {
+  let lastRun = 0;
+  let timer = null;
+  return () => {
+    if (timer) return;
+    const delay = Math.max(0, lastRun + waitMs - Date.now());
+    timer = setTimeout(() => {
+      timer = null;
+      lastRun = Date.now();
+      fn();
+    }, delay);
+  };
 }
 
 function hasVisibleOsanoSurface() {

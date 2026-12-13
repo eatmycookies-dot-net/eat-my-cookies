@@ -22,4 +22,12 @@ private/
 *.tmp
 tmp
 
-tests/fixtures/
+# Local consent fixtures are hand-written and contributor-safe, so they ARE tracked — the
+# e2e suites that need them (tests/e2e-platform-fixtures.js, tests/onetrust-reload-loop.js,
+# tests/marriott-onetrust-modes.js, tests/usercentrics-shadow-extension.js) are tracked too,
+# and a blanket ignore here left a fresh clone unable to run any of them.
+#
+# Only the downloaded vendor payloads stay out: tests/marriott-onetrust-modes.js fetches the
+# real OneTrust SDK and the publisher's own OneTrust config/brand assets on demand, which is
+# third-party content to reference at runtime, not to vendor into a public repo.
+tests/fixtures/**/vendor/

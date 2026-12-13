@@ -1508,7 +1508,10 @@
     try {
       const result = await chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null });
       const payload = result?.[MANUAL_CONSENT_OPEN_KEY];
-      if (!payload?.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
+      // Absent marker is the normal case: return without a storage write. Only a stale
+      // marker that actually exists is removed.
+      if (!payload) return false;
+      if (!payload.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
         await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
         return false;
       }

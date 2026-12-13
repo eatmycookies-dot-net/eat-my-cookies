@@ -60,6 +60,44 @@ These should stay below the line unless discovery data shows stronger frequency 
 - `Sirdata CMP`
 - `DataPrivacyManager`
 
+## Engineering Follow-Ups (Not CMP Expansion)
+
+Runtime-cost work on existing families, tracked here so it isn't lost between releases.
+
+### Inject frame handlers only into frames that look like consent UIs
+
+`content/sp-frame-handler.js` and `content/cm-frame-handler.js` (about 90 KB together) and
+`content/appconsent-frame-handler.js` are statically injected with `all_frames: true` and
+`match_about_blank: true`, so every ad, video and embed iframe on every page parses them. The
+cheap wins are already in: no storage write when no manual-consent marker exists, a single
+combined-selector walk for ConsentManager detection, and AppConsent touching storage only
+after a cheap DOM match.
+
+Remaining plan:
+
+1. Keep the existing static injection for the top frame only (`sp-frame-handler.js` also runs
+   top-frame logic, the silent-shell watcher).
+2. Add a tiny `all_frames` gate script that bails out in the top frame and otherwise does cheap
+   host and DOM checks: Sourcepoint and consentmanager hosts, `[class*="sp_choice_type"]`,
+   `[data-sp-action]`, `#cmpbox` / `.cmpbox*`, `.button__refuseAll` / `.button__skip`. The gate
+   re-checks on a short coalesced MutationObserver window, because these UIs can render late.
+3. On a match, the gate messages the service worker, which calls
+   `chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files })` with only
+   the handler that frame needs. No new permission is needed (`scripting` and `<all_urls>` are
+   already granted).
+4. Keep injection idempotent per frame (a window flag) so gate re-checks can't double-inject.
+
+Validation needed before shipping, headed, all preference modes (reject, accept, custom,
+CCPA do-not-sell): a Sourcepoint GDPR site, a Sourcepoint US/USNat site, `dw.com`
+(consentmanager, including the privacy-settings detour), Le Figaro (AppConsent in
+`about:srcdoc`), plus a busy ad-heavy page to confirm the CPU drop. The main risk is timing:
+dynamic injection lands later than `document_idle` static injection, so check that fast-closing
+or auto-advancing frame UIs are still caught.
+
+Cross-browser note: `chrome.scripting.executeScript` with `frameIds` exists in Firefox MV3 as
+`browser.scripting`. Safari support for per-frame targeting needs checking before this becomes
+the only injection path there.
+
 ## Public Documentation Rule
 
 When a CMP moves from discovery into real support work:

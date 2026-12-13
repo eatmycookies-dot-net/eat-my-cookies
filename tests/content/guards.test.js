@@ -2342,7 +2342,7 @@ describe('frame handlers — temporary skip guards', () => {
     expect(mainSource.indexOf('if (!force && await isManualConsentOpenSuppressed())')).toBeLessThan(mainSource.indexOf('scheduleShopifyWatch(prefs);'));
     expect(spSource).toContain('if (await isManualConsentOpenSuppressed(site)) return;');
     expect(cmSource).toContain('if (await isManualConsentOpenSuppressed(topSite)) return;');
-    expect(appConsentSource).toContain('if (await isManualConsentOpenSuppressed(referrerHost())) return;');
+    expect(appConsentSource).toContain('if (await isManualConsentOpenSuppressed(referrerHost())) return null;');
     expect(cmSource).toContain('if (!suppressed) chrome.runtime.sendMessage');
   });
 
@@ -2840,5 +2840,50 @@ describe('tcf-interceptor.js — guardian hostname: __tcfapi NOT defined', () =>
 
     expect(responsePayload?.__tcfapiReturn?.callId).toBe(42);
     expect(responsePayload?.__tcfapiReturn?.success).toBe(true);
+  });
+});
+
+describe('watcher / frame-handler performance guards', () => {
+  const mainSource = readSource('content/main.js');
+  const workerSource = readSource('background/service-worker.js');
+
+  it('post-bootstrap watchers coalesce mutations and narrow attribute observation', () => {
+    const coalesced = mainSource.match(/new MutationObserver\(coalesceWatchCallback\(/g) ?? [];
+    expect(coalesced.length).toBeGreaterThanOrEqual(4);
+    const filtered = mainSource.match(/attributeFilter: WATCH_ATTRIBUTE_FILTER/g) ?? [];
+    expect(filtered.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('late/Osano/Shopify watchers claim the running guard before the first await', () => {
+    for (const fn of ['scheduleShopifyWatch', 'scheduleOsanoWatch', 'scheduleLateDomWatch']) {
+      const body = mainSource.slice(mainSource.indexOf(`function ${fn}(`));
+      const tryHandle = body.slice(body.indexOf('const tryHandle = async () => {'), body.indexOf('const tryHandleOnce'));
+      expect(tryHandle.indexOf('running = true;')).toBeGreaterThan(-1);
+      expect(tryHandle.indexOf('running = true;')).toBeLessThan(tryHandle.indexOf('await '));
+    }
+  });
+
+  it('manual-consent check does not write storage when no marker exists', () => {
+    const fn = mainSource.slice(mainSource.indexOf('async function isManualConsentOpenSuppressed('));
+    expect(fn).toContain('const payload = await readManualConsentMarker();\n    if (!payload) return false;');
+    expect(mainSource).toContain('chrome.storage.onChanged.addListener');
+    for (const rel of ['content/sp-frame-handler.js', 'content/cm-frame-handler.js', 'content/appconsent-frame-handler.js']) {
+      expect(readSource(rel)).toContain('if (!payload) return false;');
+    }
+  });
+
+  it('context menu state ignores background tabs', () => {
+    expect(workerSource).toContain('if (!tab?.active) return;');
+  });
+
+  it('stats/override mutating messages are serialized', () => {
+    for (const call of [
+      'serializeStorageMutation(() => handleActionFired(message, sender))',
+      'serializeStorageMutation(() => setSiteDisabled(message.domain, Boolean(message.disabled)))',
+      'serializeStorageMutation(() => removeSiteOverrideAndData(message.domain))',
+      'serializeStorageMutation(() => clearAllSiteOverridesAndData())',
+    ]) {
+      expect(workerSource).toContain(call);
+    }
   });
 });

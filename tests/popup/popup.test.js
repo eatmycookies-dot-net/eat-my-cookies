@@ -85,6 +85,7 @@ function buildPopupDOM() {
       <button id="import-btn">Import</button>
       <input type="file" id="import-file">
       <button id="clear-overrides-btn">Clear overrides</button>
+      <button id="clear-site-history-btn">Clear site history</button>
       <span id="version-label"></span>
       <a id="report-bug-link" href="#"></a>
       <button id="restart-onboarding-btn"></button>

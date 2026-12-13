@@ -1046,11 +1046,24 @@ function hasVisibleOneTrustPrivacyChoicesEntry() {
   return hasVisibleSelector(ONETRUST_OPEN_CONTROL_SELECTORS);
 }
 
+// tryCMPsCore() calls detectCMP() for every rule in a synchronous run of misses, and each
+// script_src detector used to rebuild Array.from(document.scripts). Snapshot the script
+// srcs once per synchronous pass; the snapshot is dropped at the next microtask so a
+// later pass (after an await or a new mutation) always sees fresh scripts.
+let detectScriptSrcSnapshot = null;
+function currentScriptSrcs() {
+  if (!detectScriptSrcSnapshot) {
+    detectScriptSrcSnapshot = Array.from(document.scripts, (script) => script.src).filter(Boolean);
+    queueMicrotask(() => { detectScriptSrcSnapshot = null; });
+  }
+  return detectScriptSrcSnapshot;
+}
+
 function detectCMP(cmp) {
   return cmp.detectors.some((d) => {
     if (d.type === 'css_selector') return !!document.querySelector(d.value);
     if (d.type === 'script_src') {
-      return Array.from(document.scripts).some((script) => script.src && script.src.includes(d.value));
+      return currentScriptSrcs().some((src) => src.includes(d.value));
     }
     if (d.type === 'js_global') {
       // Can't reach page globals from ISOLATED world — check DOM signature only

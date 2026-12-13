@@ -191,6 +191,10 @@
   "settingsClearOverrides": {
     "message": "Cancella eccezioni sito"
   },
+  "settingsClearSiteHistory": {
+    "message": "Cancella cronologia dei siti",
+    "description": "Settings button: forget which sites were handled (keeps totals)"
+  },
   "settingsReportBug": {
     "message": "Segnala un bug ↗"
   },

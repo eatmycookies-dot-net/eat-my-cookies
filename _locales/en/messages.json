@@ -255,6 +255,10 @@
     "message": "Clear site overrides",
     "description": "Clear overrides button"
   },
+  "settingsClearSiteHistory": {
+    "message": "Clear site history",
+    "description": "Settings button: forget which sites were handled (keeps totals)"
+  },
   "settingsReportBug": {
     "message": "Report a bug ↗",
     "description": "Bug report link"

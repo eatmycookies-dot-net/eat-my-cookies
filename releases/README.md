@@ -631,6 +631,6 @@ Reviewer notes:
 - `tabs`: used to refresh or update the current tab after a user-triggered settings or site action.
 - `contextMenus`: used for right-click controls such as opening the popup or disabling the extension on a site.
 - `storage`: used for preferences, site exceptions, and local stats.
-- `browsingData`: used only for user-triggered cleanup of site-specific cookies and storage when clearing or removing a site override.
+- `browsingData`: used only when the user removes a site exception (or clears all of them), to delete that site's cookies and storage. This erases the consent choice the exception left behind (for example an "Always accept" choice) so the user's current preference is applied on the next visit, instead of the old choice silently staying in force. It never runs automatically or during normal browsing.
 
 - Update this file with a short human summary whenever a release zip is created.

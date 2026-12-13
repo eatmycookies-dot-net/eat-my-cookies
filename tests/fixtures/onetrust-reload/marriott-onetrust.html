@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!-- fixture-provenance
+source: https://www.marriott.com/default.mi
+cmp: OneTrust 202411.2.0 (numeric group ids 1/3/4/6, no _BG group, no banner element)
+measured: 2026-09-07
+method: live DOM + OneTrust.GetDomainData() read in an ordinary browser session; the Playwright harness is Akamai-blocked on this host
+note: page SHAPE only. Behavioural coverage lives in tests/marriott-onetrust-modes.js, which runs the real SDK.
+-->
+<meta charset="utf-8">
+<title>Marriott OneTrust footer-only fixture</title>
+</head>
+<body>
+<h1>Fixture: marriott.com's OneTrust deployment (footer opener only, numeric group ids)</h1>
+<p>
+  Built from measurements taken against the live site on 2026-09-07 (OneTrust
+  <code>202411.2.0</code>, geolocation <code>US;NY</code>). marriott.com is unreachable from
+  the Playwright harness (Akamai), but loads normally in an ordinary browser session, which is
+  where these values came from.
+</p>
+<p>
+  The properties that matter, none of which any other fixture in this directory has:
+</p>
+<ul>
+  <li><b>Numeric group ids</b> — <code>1</code> Strictly Necessary, <code>2</code>
+      Performance, <code>3</code> Functional, <code>4</code> Advertising/Sale/Share,
+      <code>6</code> Analytics, plus <code>C0005</code> Social Media whose parent is
+      <code>4</code>. <b>No <code>_BG</code> group exists at all</b>, even though this is a
+      US CCPA deployment — the sale opt-out lives inside group <code>4</code>.</li>
+  <li><b>No <code>#onetrust-banner-sdk</code> element, ever</b>, on a normal US visit.</li>
+  <li><code>#onetrust-consent-sdk</code> is <code>display:block</code> with a <b>0x0</b>
+      rect; <code>#onetrust-pc-sdk</code> is <code>display:none</code>.</li>
+  <li><b><code>#ot-sdk-btn</code> ("Tracking Preferences") is permanently visible</b> at
+      ~131x54 on every page, regardless of consent state. It is the only consent-related
+      thing on screen — and it is an opener, not a prompt.</li>
+  <li><b><code>OneTrust.Accept</code> does not exist on this build</b>; the accept-all
+      method is <code>OneTrust.AllowAll</code>.</li>
+</ul>
+<p>
+  NOTE: this fixture reproduces the page SHAPE only. The deeper bug — that a bulk
+  <code>RejectAll()</code>/<code>Accept()</code> cannot express a mixed preference — is
+  invisible to any stub whose <code>UpdateConsent</code> is a plain setter, and is covered
+  instead by <code>tests/marriott-onetrust-modes.js</code>, which runs the real OneTrust SDK.
+</p>
+<p id="page-marker"></p>
+
+<!-- Measured: display:block but a 0x0 rect, because its children are taken out of flow. -->
+<div id="onetrust-consent-sdk" style="display:block;width:0;height:0;overflow:visible;">
+  <div class="onetrust-pc-dark-filter" style="display:none;"></div>
+
+  <!-- NOTE: there is deliberately no #onetrust-banner-sdk. Adding one would make this a
+       different site and would hide the bug: the whole point is that nothing is asking. -->
+
+  <div id="onetrust-pc-sdk" class="otPcTab" style="display:none;position:fixed;top:0;left:0;width:420px;">
+    <div role="dialog" aria-modal="true" aria-label="Privacy Preference Center">
+      <div id="ot-pc-content">
+        <ul>
+          <li class="ot-cat-item ot-always-active-group ot-vs-config" data-optanongroupid="1">
+            Strictly Necessary Cookies Always Active
+            <input type="checkbox" id="ot-group-id-1" class="category-switch-handler" data-optanongroupid="1" checked disabled>
+          </li>
+          <li class="ot-cat-item ot-vs-config" data-optanongroupid="3">
+            Functional Cookies Functional cookies remember choices you make
+            <input type="checkbox" id="ot-group-id-3" class="category-switch-handler" data-optanongroupid="3">
+          </li>
+          <li class="ot-cat-item ot-vs-config" data-optanongroupid="4">
+            Advertising, Sale, and Share Cookies
+            <input type="checkbox" id="ot-group-id-4" class="category-switch-handler" data-optanongroupid="4">
+          </li>
+          <li class="ot-cat-item ot-vs-config" data-optanongroupid="6">
+            Analytics Cookies Analytics cookies (also known as performance cookies)
+            <input type="checkbox" id="ot-group-id-6" class="category-switch-handler" data-optanongroupid="6">
+          </li>
+        </ul>
+      </div>
+      <div class="ot-pc-footer">
+        <button id="accept-recommended-btn-handler">Allow All</button>
+        <button class="ot-pc-refuse-all-handler">Reject All</button>
+        <button class="save-preference-btn-handler onetrust-close-btn-handler">Confirm My Choices</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- The reported trigger: "if I click on the marriott logo, it shows up again and never
+     takes action". Marriott is a Next.js SPA, so this is a pushState route change with no
+     document load at all — every document-load-scoped guard in the extension is bypassed,
+     while OneTrust's surface is re-rendered by the app. -->
+<a id="site-logo" href="/default.mi" style="display:inline-block;">MARRIOTT BONVOY</a>
+
+<footer>
+  <!-- Measured verbatim: an <a>, not a <button>, carrying BOTH #ot-sdk-btn and
+       .ot-sdk-show-settings, and visible on every page whatever the consent state is. -->
+  <a id="ot-sdk-btn" class="ot-sdk-show-settings" tabindex="0" role="link"
+     href="javascript:void(0)" style="display:inline-block;width:131px;height:54px;">Tracking Preferences</a>
+</footer>
+
+<script>
+(function () {
+  var OPTIONAL = ['3', '4', '6'];
+
+  function readCookie(name) {
+    var hit = document.cookie.split('; ').find(function (p) { return p.startsWith(name + '='); });
+    return hit ? hit.slice(name.length + 1) : null;
+  }
+  function bump(key) {
+    var next = Number(sessionStorage.getItem(key) || '0') + 1;
+    sessionStorage.setItem(key, String(next));
+    return next;
+  }
+  function toggle(id) { return document.getElementById('ot-group-id-' + id); }
+  function pc() { return document.getElementById('onetrust-pc-sdk'); }
+
+  // Records WHICH page view each open happened on. Page one legitimately opens the hidden
+  // center to apply the choice; the requirement is that no later page view opens it again.
+  function showPc() {
+    bump('__fixturePcOpens');
+    var views = Number(sessionStorage.getItem('__fixturePageViews') || '0');
+    var seen = JSON.parse(sessionStorage.getItem('__fixtureOpenViews') || '[]');
+    if (seen.indexOf(views) === -1) {
+      seen.push(views);
+      sessionStorage.setItem('__fixtureOpenViews', JSON.stringify(seen));
+    }
+    pc().style.display = 'block';
+    document.querySelector('.onetrust-pc-dark-filter').style.display = 'block';
+  }
+  function hidePc() {
+    pc().style.display = 'none';
+    document.querySelector('.onetrust-pc-dark-filter').style.display = 'none';
+  }
+
+  function writeConsentCookie() {
+    var groups = ['1:1'].concat(OPTIONAL.map(function (id) {
+      return id + ':' + (toggle(id).checked ? '1' : '0');
+    })).join(',');
+    document.cookie = 'OptanonConsent=isGpcEnabled=0&datestamp=' + encodeURIComponent(new Date().toString())
+      + '&version=202411.2.0&browserGpcFlag=0&isIABGlobal=false&hosts=&interactionCount=1'
+      + '&isAnonUser=1&landingPath=NotLandingPage&groups=' + encodeURIComponent(groups)
+      + '&geolocation=US;NY&AwaitingReconsent=false; path=/';
+    document.cookie = 'OptanonAlertBoxClosed=' + new Date().toISOString() + '; path=/; max-age=31536000';
+  }
+
+  function setAll(checked) {
+    OPTIONAL.forEach(function (id) { toggle(id).checked = checked; });
+  }
+  function doSave() { bump('__fixtureSaves'); writeConsentCookie(); hidePc(); }
+
+  document.querySelector('.save-preference-btn-handler').addEventListener('click', doSave);
+  document.querySelector('.ot-pc-refuse-all-handler').addEventListener('click', function () {
+    setAll(false); doSave();
+  });
+  document.getElementById('accept-recommended-btn-handler').addEventListener('click', function () {
+    setAll(true); doSave();
+  });
+  document.getElementById('ot-sdk-btn').addEventListener('click', function (e) { e.preventDefault(); showPc(); });
+
+  // Measured API surface. Accept is deliberately ABSENT — this build only has AllowAll.
+  window.OneTrust = {
+    UpdateConsent: function (type, value) {
+      if (type !== 'Category') return;
+      var parts = String(value).split(':');
+      var el = toggle(parts[0]);
+      if (el) el.checked = parts[1] === '1';
+      writeConsentCookie();
+    },
+    AllowAll: function () { setAll(true); writeConsentCookie(); },
+    RejectAll: function () { setAll(false); writeConsentCookie(); hidePc(); },
+    ToggleInfoDisplay: showPc,
+    Close: hidePc,
+    SetAlertBoxClosed: function () {
+      document.cookie = 'OptanonAlertBoxClosed=' + new Date().toISOString() + '; path=/; max-age=31536000';
+    },
+    IsAlertBoxClosed: function () { return Boolean(readCookie('OptanonAlertBoxClosed')); },
+    IsAlertBoxClosedAndValid: function () { return Boolean(readCookie('OptanonAlertBoxClosed')); },
+    OnConsentChanged: function () {},
+    ReconsentGroups: function () {},
+    GetDomainData: function () {
+      return { Version: '202411.2.0', Groups: [
+        { OptanonGroupId: '1', CustomGroupId: '1', GroupName: 'Strictly Necessary Cookies', Parent: '' },
+        { OptanonGroupId: '3', CustomGroupId: '3', GroupName: 'Functional Cookies', Parent: '' },
+        { OptanonGroupId: '2', CustomGroupId: '2', GroupName: 'Performance Cookies', Parent: '' },
+        { OptanonGroupId: 'C0005', CustomGroupId: 'C0005', GroupName: 'Social Media Cookies', Parent: '4' },
+        { OptanonGroupId: '4', CustomGroupId: '4', GroupName: 'Advertising, Sale, and Share Cookies', Parent: '' },
+        { OptanonGroupId: '6', CustomGroupId: '6', GroupName: 'Analytics Cookies', Parent: '' }
+      ] };
+    }
+  };
+
+  Object.defineProperty(window, '__fixtureState', {
+    get: function () {
+      return {
+        pageViews: Number(sessionStorage.getItem('__fixturePageViews') || '0'),
+        pcOpenCount: Number(sessionStorage.getItem('__fixturePcOpens') || '0'),
+        openViews: JSON.parse(sessionStorage.getItem('__fixtureOpenViews') || '[]'),
+        saveCount: Number(sessionStorage.getItem('__fixtureSaves') || '0'),
+        spaNavs: Number(sessionStorage.getItem('__fixtureSpaNavs') || '0'),
+        alertBoxClosed: readCookie('OptanonAlertBoxClosed'),
+        cookie: readCookie('OptanonConsent'),
+        bannerVisible: false,
+        pcVisible: getComputedStyle(pc()).display !== 'none',
+        toggles: OPTIONAL.map(function (id) { return 'ot-group-id-' + id + '=' + toggle(id).checked; })
+      };
+    }
+  });
+
+  // Hydrate the toggles from any previously saved choice, like the real SDK does.
+  function hydrateFromCookie() {
+    var saved = decodeURIComponent(readCookie('OptanonConsent') || '');
+    var groupText = saved.match(/groups=([^&]*)/);
+    if (!groupText) return;
+    groupText[1].split(',').forEach(function (pair) {
+      var kv = pair.split(':');
+      if (toggle(kv[0])) toggle(kv[0]).checked = kv[1] === '1';
+    });
+  }
+  hydrateFromCookie();
+
+  // SPA route change: no document load, so nothing about the page is torn down. The app
+  // re-renders and OneTrust's preference center comes back as a fresh, closed surface.
+  document.getElementById('site-logo').addEventListener('click', function (e) {
+    e.preventDefault();
+    bump('__fixtureSpaNavs');
+    history.pushState({}, '', '/default.mi?spa=' + Date.now());
+    hidePc();
+    // Re-render the category rows the way a client-side route change does, so anything
+    // watching the DOM sees a genuinely new subtree rather than the original nodes.
+    var content = document.getElementById('ot-pc-content');
+    content.innerHTML = content.innerHTML;
+    hydrateFromCookie();
+    document.getElementById('page-marker').textContent =
+      'SPA view #' + sessionStorage.getItem('__fixtureSpaNavs') + ' — path ' + location.pathname;
+  });
+
+  var views = bump('__fixturePageViews');
+  document.getElementById('page-marker').textContent = 'page view #' + views + ' — path ' + location.pathname;
+})();
+</script>
+</body>
+</html>
