@@ -1,5 +1,5 @@
 {
-  "version": "1.3.4",
+  "version": "1.4.0",
   "sites": [
     {
       "name": "The Guardian (EU/GDPR)",
@@ -265,12 +265,15 @@
         }
       },
       "expectActivityRecorded": true,
-      "expectedActivityMethod": "site_override:accept_all",
+      "expectedActivityMethodPrefixes": [
+        "site_override:accept_all",
+        "site_specific:accept_all"
+      ],
       "forbiddenTextAfterHandle": [
         "souhaitez-vous retirer votre consentement",
         "retirer mon consentement"
       ],
-      "note": "French root consent-or-pay wall with the user's site-specific Always Accept override. This should accept the wall directly and must not run the /en/ post-accept settings recovery, which can open Le Monde's withdrawal modal.",
+      "note": "French root consent-or-pay wall with the user's site-specific Always Accept override. This should accept the wall directly and must not run the /en/ post-accept settings recovery, which can open Le Monde's withdrawal modal. Accepts either accept_all method label: scheduleDynamicSiteSpecificWatch()'s watcher can independently re-enter handleLeMonde's accept branch a few dozen ms after the first successful accept (confirmed live 2026-08-15, more frequent under VPN latency) and occasionally wins the race to report last, recording the generic site_specific:accept_all instead of site_override:accept_all — both mean the same real outcome (accept applied via the override), verified by forbiddenTextAfterHandle and the banner actually being gone either way. Mitigated (not fully eliminated) in handleLeMonde with an in-flight lock plus an already-accepted cookie check — see the comment there.",
       "bannerSelectors": [
         ".gdpr-lmd-wall",
         "[data-gdpr-expression='acceptAll']",
@@ -962,6 +965,60 @@
       ],
       "consentSelectors": [
         "#onetrust-pc-btn-handler",
+        ".ot-sdk-show-settings",
+        ".save-preference-btn-handler",
+        ".category-switch-handler"
+      ]
+    },
+    {
+      "name": "Marriott",
+      "url": "https://www.marriott.com/default.mi",
+      "region": "US",
+      "cmp": "OneTrust (CCPA footer-only, no on-screen banner)",
+      "tier": "cmp-api",
+      "preference": "reject_all",
+      "ccpaDoNotSell": true,
+      "expectActivityRecorded": true,
+      "note": "No banner ever renders for a normal US visit; the only surface is the persistent #ot-sdk-btn (\"Tracking Preferences\") footer opener, present regardless of consent state. Category group IDs are bare numbers (1/3/4/6), not the more common C000x convention. See docs/cmp-impact-map.md's marriott.com write-up (2026-09-05) for the repeated open/close bug this covers. Currently SKIPs in the automated non-VPN harness: the site returns a 403 on a page resource under Playwright, consistent with edge/bot-mitigation treating the automation fingerprint differently than a normal browser (this repo's live manual-browser investigation was not blocked). Keep as a regression target rather than a clean automation pass until that's resolved or worked around.",
+      "expectedOneTrustToggleStates": {
+        "ot-group-id-3": false,
+        "ot-group-id-4": false,
+        "ot-group-id-6": false
+      },
+      "handleWaitMs": 12000,
+      "bannerSelectors": [
+        "#onetrust-banner-sdk",
+        "#onetrust-consent-sdk",
+        "#onetrust-pc-sdk"
+      ],
+      "consentSelectors": [
+        "#ot-sdk-btn",
+        ".ot-sdk-show-settings",
+        ".save-preference-btn-handler",
+        ".category-switch-handler"
+      ]
+    },
+    {
+      "name": "Marriott (Accept + CCPA Opt-Out)",
+      "url": "https://www.marriott.com/default.mi",
+      "region": "US",
+      "cmp": "OneTrust (CCPA footer-only, no on-screen banner)",
+      "tier": "cmp-api",
+      "preference": "accept_all",
+      "ccpaDoNotSell": true,
+      "expectActivityRecorded": true,
+      "note": "Hybrid accept_all + ccpaDoNotSell case: the Advertising/Sale/Share group (ot-group-id-4) must stay off even though the visit is otherwise accept_all. Same automated-harness bot-mitigation caveat as the reject_all Marriott fixture above.",
+      "expectedOneTrustToggleStates": {
+        "ot-group-id-4": false
+      },
+      "handleWaitMs": 12000,
+      "bannerSelectors": [
+        "#onetrust-banner-sdk",
+        "#onetrust-consent-sdk",
+        "#onetrust-pc-sdk"
+      ],
+      "consentSelectors": [
+        "#ot-sdk-btn",
         ".ot-sdk-show-settings",
         ".save-preference-btn-handler",
         ".category-switch-handler"
@@ -2135,12 +2192,20 @@
       ]
     },
     {
-      "name": "CookieWow Help",
-      "url": "https://help.cookiewow.com/en/article/how-to-customize-cookie-banner-css-13nxfte/",
+      "name": "Techsauce (TH/PDPA)",
+      "url": "https://techsauce.co/",
       "region": "US",
+      "locale": "th-TH",
+      "acceptLanguage": "th-TH,th;q=0.9,en;q=0.8",
       "cmp": "Cookie Wow",
+      "note": "Live-verified 2026-08-15: help.cookiewow.com never exposed a live consent surface (see docs/cmp-roadmap.md history), so this real customer site was found via Cookie Wow's own published client testimonials (techsauce.co is named as a customer on cookiewow.com/en). Confirmed live via cookiecdn.com/cwc.js and .cwc-* banner markup; category titles match the Thai COOKIEWOW_ANALYTICS_PATTERNS/COOKIEWOW_MARKETING_PATTERNS regexes exactly ('คุกกี้ในส่วนวิเคราะห์' / 'คุกกี้ในส่วนการตลาด'). Both category switches default OFF and were confirmed independently toggleable via a real click before the extension test was added.",
       "tier": "dom",
-      "preference": "reject_all",
+      "preference": "custom",
+      "categoryPreferences": {
+        "analytics": true,
+        "advertising": false,
+        "ccpaDoNotSell": true
+      },
       "bannerSelectors": [
         ".cwc-banner-container",
         ".cwc-consent-summary-container"
@@ -2584,30 +2649,15 @@
     },
     {
       "name": "Diariomotor Clickio",
-      "url": "https://www.diariomotor.com/diariomotor-sin-cookies/",
+      "url": "https://www.diariomotor.com/",
       "region": "EU",
       "locale": "es-ES",
       "acceptLanguage": "es-ES,es;q=0.9,en;q=0.8",
-      "cmp": "Clickio",
-      "tier": "dom",
-      "preference": "custom",
-      "categoryPreferences": {
-        "functional": true,
-        "analytics": false,
-        "advertising": false,
-        "ccpaDoNotSell": true,
-        "uncategorized": "reject"
-      },
-      "bannerSelectors": [
-        "#cl-consent",
-        ".cl-consent__inner",
-        ".dm-button.cursor-pointer"
-      ],
-      "consentSelectors": [
-        ".cl-consent__btn--outline",
-        ".cl-consent-tabs__item",
-        ".dm-button.cursor-pointer"
-      ]
+      "cmp": "Clickio (consent-or-pay)",
+      "tier": "n/a",
+      "note": "Saving anything other than full accept redirects away from the article to /diariomotor-sin-cookies/, a subscription-upsell page, instead of showing the content. Accept is the only path that keeps you on the page you were reading — confirmed live 2026-08-12.",
+      "bannerSelectors": [],
+      "consentSelectors": []
     },
     {
       "name": "LiveRamp Cookie Preferences",
@@ -3415,6 +3465,38 @@
       ],
       "consentSelectors": [
         "#privacy_manager_modal"
+      ]
+    },
+    {
+      "name": "Lush (DE)",
+      "url": "https://www.lush.com/de/en",
+      "region": "EU",
+      "locale": "de-DE",
+      "acceptLanguage": "de-DE,de;q=0.9",
+      "cmp": "Portal Cookie Banner",
+      "tier": "dom",
+      "bannerSelectors": [
+        "#portal-cookie-banner",
+        "[data-test='cookie__accept']",
+        "[data-test='cookie__reject']"
+      ],
+      "consentSelectors": [
+        "[data-test='cookie__reject']"
+      ]
+    },
+    {
+      "name": "Red Hat Developer",
+      "url": "https://developers.redhat.com/articles/2026/07/27/standardize-project-context-agentsmd-and-agent-skills",
+      "region": "US",
+      "cmp": "TrustArc",
+      "tier": "dom",
+      "handleWaitMs": 12000,
+      "note": "TrustArc's own preference-manager config declares a 6s internal cmTimeout for the shadow-DOM 'More Options' panel's cold asset load (GWT bundle, fonts from consent.trustarc.com) — reject/custom need more than the default handleWaitMs to open the panel, decline/save, and dismiss the confirmation.",
+      "bannerSelectors": [
+        "#truste-consent-track"
+      ],
+      "consentSelectors": [
+        "#truste-consent-track"
       ]
     }
   ]

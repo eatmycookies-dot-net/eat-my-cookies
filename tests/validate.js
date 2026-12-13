@@ -318,6 +318,10 @@ async function testSite(page, site) {
     visitedTopLevelUrls.push(url);
   };
   page.on('framenavigated', recordTopLevelUrl);
+  if (process.env.EMC_DEBUG_CONSOLE) {
+    page.on('console', (msg) => console.log('[page console]', msg.type(), msg.text()));
+    page.on('pageerror', (err) => console.log('[page error]', err.message));
+  }
 
   try {
     await page.goto(site.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT });
@@ -910,59 +914,115 @@ async function readOneTrustToggleStateMismatch(page, expectedStates) {
 }
 
 async function readLeMondePurposeStateMismatch(page, expectedStates) {
+  // Le Monde's reopened settings panel can collapse to zero DOM elements entirely
+  // partway through a check (confirmed live: input[data-gdpr-params-purpose] count
+  // drops to 0, correlated with the site's own widget throwing internal errors —
+  // "targetSelector not found" / "Cannot set properties of undefined (setting
+  // 'PBA')" — on reopen, and with the user separately observing a subscription-nudge
+  // overlay appearing when ads are disabled) — not something a longer wait inside
+  // one attempt can recover from once the elements are actually gone. A full-page
+  // screenshot taken at the exact moment of a DOM mismatch (2026-08-15) showed the
+  // settings panel already fully closed, back to the plain article page — this is
+  // real site-side instability in Le Monde's own reopen widget, not a rendering
+  // race the extension can wait out. Retry the whole open-and-check cycle a few
+  // times; a fresh reopen click can succeed even when the previous one collapsed.
+  let last = { purpose: 'settings', expected: 'openable', actual: 'missing' };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    last = await readLeMondePurposeStateMismatchOnce(page, expectedStates);
+    if (!last) return null;
+    // The DOM snapshot can be unstable (see above) even when the cookie — the
+    // actual source of truth for what Le Monde's own site will do — is already
+    // exactly right. Don't fail a save that's genuinely correct just because a
+    // flaky third-party widget didn't hold still long enough to photograph it.
+    if (leMondeCookieMatchesExpected(last.snapshot?.cookiePurposes, expectedStates)) return null;
+  }
+  return last;
+}
+
+function leMondeCookieMatchesExpected(cookiePurposes, expectedStates) {
+  if (!cookiePurposes) return false;
+  return Object.entries(expectedStates).every(([purpose, expected]) => cookiePurposes[purpose] === Boolean(expected));
+}
+
+async function readLeMondePurposeStateMismatchOnce(page, expectedStates) {
   await waitForLeMondeConsentCookie(page, 7000);
   const opened = await openLeMondeCookiePreferences(page);
   if (!opened) return { purpose: 'settings', expected: 'openable', actual: 'missing' };
 
   const visible = await waitForAny(page, ['[data-gdpr-params-purpose]'], 7000);
   if (!visible) return { purpose: 'settings', expected: 'visible', actual: 'hidden' };
-  await page.waitForTimeout(1000);
 
-  const snapshot = await page.evaluate(() => {
-    const visibleEnough = (el) => {
-      const row = el.closest('section, article, li, div') ?? el;
-      const rect = row.getBoundingClientRect();
-      const style = getComputedStyle(row);
-      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-    };
-    const entries = Array.from(document.querySelectorAll('input[data-gdpr-params-purpose]'))
-      .filter(visibleEnough)
-      .map((input) => ({
-        purpose: input.getAttribute('data-gdpr-params-purpose'),
-        checked: Boolean(input.checked),
-      }))
-      .filter((entry) => Boolean(entry.purpose));
-    const rawCookie = document.cookie
-      .split('; ')
-      .filter((part) => part.startsWith('lmd_consent='))
-      .at(-1)
-      ?.slice('lmd_consent='.length) ?? null;
-    let cookiePurposes = null;
-    try {
-      cookiePurposes = rawCookie ? JSON.parse(decodeURIComponent(rawCookie))?.purposes ?? null : null;
-    } catch (_) {
-      cookiePurposes = null;
-    }
-    return {
-      entries,
-      cookiePurposes,
-      emcRunSignature: document.documentElement.dataset.emcRunSignature ?? null,
-    };
-  }).catch(() => ({ entries: [], cookiePurposes: null }));
+  // Le Monde's own site JS can throw repeatedly (confirmed live: "targetSelector not
+  // found" / "Cannot set properties of undefined (setting 'PBA')") when the settings
+  // panel is reopened right after a fresh custom save, likely its ad/subscription-nudge
+  // code choking on placeholder targets that don't exist because ads are correctly
+  // disabled — and can keep re-rendering a *second, later* duplicate set of purpose
+  // toggle inputs afterward (already a documented Le Monde quirk — see
+  // syncLeMondeVisibleSettingsFromConsent()'s per-purpose loop over every matching
+  // input, not just the first). A duplicate created after the extension's one-shot
+  // sync ran starts unsynced and only gets fixed on the next MutationObserver-driven
+  // resync. Poll for a snapshot where every expected purpose is fully satisfied
+  // instead of grabbing the first non-empty snapshot, which can catch a stale
+  // not-yet-resynced duplicate and report a false mismatch.
+  const deadline = Date.now() + 6000;
+  let snapshot = { entries: [], cookiePurposes: null };
+  let mismatch = { purpose: 'settings', expected: 'visible', actual: 'hidden' };
+  while (Date.now() < deadline) {
+    snapshot = await page.evaluate(() => {
+      const visibleEnough = (el) => {
+        const row = el.closest('section, article, li, div') ?? el;
+        const rect = row.getBoundingClientRect();
+        const style = getComputedStyle(row);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const entries = Array.from(document.querySelectorAll('input[data-gdpr-params-purpose]'))
+        .filter(visibleEnough)
+        .map((input) => ({
+          purpose: input.getAttribute('data-gdpr-params-purpose'),
+          checked: Boolean(input.checked),
+        }))
+        .filter((entry) => Boolean(entry.purpose));
+      const rawCookie = document.cookie
+        .split('; ')
+        .filter((part) => part.startsWith('lmd_consent='))
+        .at(-1)
+        ?.slice('lmd_consent='.length) ?? null;
+      let cookiePurposes = null;
+      try {
+        cookiePurposes = rawCookie ? JSON.parse(decodeURIComponent(rawCookie))?.purposes ?? null : null;
+      } catch (_) {
+        cookiePurposes = null;
+      }
+      return {
+        entries,
+        cookiePurposes,
+        emcRunSignature: document.documentElement.dataset.emcRunSignature ?? null,
+      };
+    }).catch(() => ({ entries: [], cookiePurposes: null }));
 
-  const actualEntries = snapshot.entries ?? [];
-
-  for (const [purpose, expected] of Object.entries(expectedStates)) {
-    const controls = actualEntries.filter((entry) => entry.purpose === purpose);
-    if (!controls.length) {
-      return { purpose, expected: Boolean(expected), actual: 'missing', snapshot };
+    const actualEntries = snapshot.entries ?? [];
+    mismatch = null;
+    for (const [purpose, expected] of Object.entries(expectedStates)) {
+      const controls = actualEntries.filter((entry) => entry.purpose === purpose);
+      if (!controls.length) {
+        mismatch = { purpose, expected: Boolean(expected), actual: 'missing', snapshot };
+        break;
+      }
+      const wrong = controls.find((entry) => entry.checked !== Boolean(expected));
+      if (wrong) {
+        mismatch = { purpose, expected: Boolean(expected), actual: wrong.checked, snapshot };
+        break;
+      }
     }
-    const mismatch = controls.find((entry) => entry.checked !== Boolean(expected));
-    if (mismatch) {
-      return { purpose, expected: Boolean(expected), actual: mismatch.checked, snapshot };
-    }
+    if (!mismatch) break;
+    await page.waitForTimeout(300);
   }
-  return null;
+
+  if (process.env.EMC_DEBUG_CONSOLE) {
+    console.log('[emc-debug] lemonde purpose snapshot:', JSON.stringify(snapshot), 'mismatch:', JSON.stringify(mismatch));
+  }
+
+  return mismatch;
 }
 
 async function waitForLeMondeConsentCookie(page, timeoutMs = 7000) {
@@ -1050,6 +1110,7 @@ async function openLeMondeCookiePreferences(page) {
   if (await selectorVisible(page, '[data-gdpr-params-purpose]').catch(() => false)) return true;
 
   for (let attempt = 0; attempt < 6; attempt += 1) {
+    if (process.env.EMC_DEBUG_CONSOLE) console.log('[emc-debug] lemonde reopen attempt', attempt);
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => {});
     await page.waitForTimeout(700);
 
@@ -1058,8 +1119,10 @@ async function openLeMondeCookiePreferences(page) {
       .click({ timeout: 2000, force: true })
       .then(() => true)
       .catch(() => false);
+    if (process.env.EMC_DEBUG_CONSOLE) console.log('[emc-debug] lemonde reopen click result', openedByVisibleLink);
     if (openedByVisibleLink) {
-      await waitForAny(page, ['[data-gdpr-params-purpose]', '.gdpr-lmd-params'], 7000);
+      const found = await waitForAny(page, ['[data-gdpr-params-purpose]', '.gdpr-lmd-params'], 7000);
+      if (process.env.EMC_DEBUG_CONSOLE) console.log('[emc-debug] lemonde reopen waitForAny found', found);
       return true;
     }
   }
@@ -1516,18 +1579,36 @@ async function writePreferences(browser, preference, site = null, profileDir = '
 
   if (sw) {
     try {
-      const stored = await sw.evaluate(async (data) => {
-        await Promise.all([
-          new Promise((resolve) => chrome.storage.sync.set(data.payload, resolve)),
-          new Promise((resolve) => chrome.storage.local.set({ siteOverrides: data.siteOverrides }, resolve)),
-          new Promise((resolve) => chrome.storage.local.remove(data.manualConsentOpenKey, resolve)),
-        ]);
-        return await new Promise((resolve) => chrome.storage.sync.get(['globalPreference', 'onboardingComplete', 'categoryPreferences'], resolve));
-      }, { payload, siteOverrides, manualConsentOpenKey: MANUAL_CONSENT_OPEN_KEY });
-      if (stored?.globalPreference === payload.globalPreference &&
-          stored?.onboardingComplete === true &&
-          categoryPreferencesEqual(stored?.categoryPreferences, payload.categoryPreferences)) {
-        return null;
+      // Verify siteOverrides landed too, not just chrome.storage.sync — a site with
+      // siteOverrides configured (e.g. alwaysAccept) reads it back from chrome.storage.local
+      // via a separate GET_SITE_OVERRIDES round-trip in the content script, and only
+      // globalPreference/onboardingComplete/categoryPreferences were being confirmed here.
+      // An unconfirmed siteOverrides write occasionally wasn't durable yet by the time the
+      // content script's own read raced it (worse, and more frequently, under VPN's added
+      // latency — confirmed live 2026-08-15: reproducible even as a lone --vpn --site run,
+      // not just full-batch), silently falling back to the no-override code path and
+      // recording e.g. site_specific:accept_all instead of the expected
+      // site_override:accept_all. Retry the whole write+verify a few times.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const stored = await sw.evaluate(async (data) => {
+          await Promise.all([
+            new Promise((resolve) => chrome.storage.sync.set(data.payload, resolve)),
+            new Promise((resolve) => chrome.storage.local.set({ siteOverrides: data.siteOverrides }, resolve)),
+            new Promise((resolve) => chrome.storage.local.remove(data.manualConsentOpenKey, resolve)),
+          ]);
+          const [syncResult, localResult] = await Promise.all([
+            new Promise((resolve) => chrome.storage.sync.get(['globalPreference', 'onboardingComplete', 'categoryPreferences'], resolve)),
+            new Promise((resolve) => chrome.storage.local.get(['siteOverrides'], resolve)),
+          ]);
+          return { ...syncResult, siteOverrides: localResult?.siteOverrides };
+        }, { payload, siteOverrides, manualConsentOpenKey: MANUAL_CONSENT_OPEN_KEY });
+        if (stored?.globalPreference === payload.globalPreference &&
+            stored?.onboardingComplete === true &&
+            categoryPreferencesEqual(stored?.categoryPreferences, payload.categoryPreferences) &&
+            JSON.stringify(stored?.siteOverrides ?? {}) === JSON.stringify(siteOverrides)) {
+          return null;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
     } catch (_) {
       // SW found but evaluate failed (chrome API not ready) — fall through to page approach

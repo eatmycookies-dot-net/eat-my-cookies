@@ -28,6 +28,10 @@ Fixed in `content/main.js` (the only one of the four duplicated copies of this g
 
 **Deliberately not applied to the other three duplicated copies** (`sp-frame-handler.js`, `cm-frame-handler.js`, `appconsent-frame-handler.js`) — those run inside cross-origin iframes for other CMP families. A per-load ID generated independently inside each iframe's own script would never match one stamped by the top frame's `main.js` (different execution contexts generate different random values even for the exact same navigation), so copying this pattern there naively would defeat the guard entirely rather than fix it. Making it work correctly across frames would need the marker's page-load identity mediated through the background service worker (which does have visibility into top-level tab navigation), which is real, separate scope — those three still use the flat 120s timer for now.
 
+**`wasHandledForCurrentPage()` marker had no notion of page-load identity (fixed 2026-08-12).** Found while investigating a user's report that revisiting diariomotor.com's homepage after a successful run showed a fresh banner that the extension then failed to handle. `content/main.js`'s `handledKey()` is scoped to `site:pathname:preferenceSignature`, and `sessionStorage` (used so the marker survives the async retry/watcher loops within one page instance) persists across reloads/navigations within the same tab by design. A site that legitimately re-shows its banner/wall on every navigation to the same path — confirmed live on diariomotor.com, see the "Clickio" section below — has no way to distinguish "still the same page instance" from "a real navigation happened, this is a fresh banner," so the very first successful run permanently blocked every later attempt for the rest of the tab's session (no reload could ever clear it, unlike the 15s `isFlowCoolingDown` cooldown or the already-fixed 2-minute manual-consent-open marker). Fixed the same way the manual-consent-open marker already was on 2026-08-10: `markHandledForCurrentPage()` now stamps the stored marker with `CURRENT_PAGE_LOAD_ID` (the same module-scope value already used for that fix — one fresh value per content-script injection, i.e. per real navigation including a same-URL reload), and `wasHandledForCurrentPage()` treats a marker whose `pageLoadId` doesn't match the page currently running it as stale and clears it, rather than letting it block a genuinely new page load. A marker set and checked within the *same* page instance (repeated watcher/retry calls with no navigation in between) is unaffected — verified with an isolated logic check across two simulated page loads sharing one `sessionStorage`. This function is called from 6 places across `main.js` (the coordinator's own gate, Shopify/OneTrust/other retry-watcher loops); the fix only changes behavior across a real navigation boundary, never within one page instance, so none of those callers' existing "don't re-handle within this page" behavior changes.
+
+**Focus left stranded on the last-clicked button after handling (fixed 2026-08-12).** Reported by a user testing `peterborough.gov.uk/cookies` (Cookie Control by Civic): after the extension finished, keyboard focus was left on the settings-opener button in the bottom-left corner instead of returning to wherever it was before the extension started clicking around. `dom-handler.js`'s low-level click dispatch (`dispatchNativeClick`/`dispatchSyntheticClick`) calls `el.focus()` before every click across every CMP family, by design — many sites' own click handlers only fire correctly for a focused, trusted-feeling interaction — so removing that would be a much larger, riskier change than what this bug actually needed. Fixed instead by capturing `document.activeElement` once before `tryCMPs()`'s per-CMP dispatch loop runs (renamed to `tryCMPsCore()`) and restoring it once in a `finally` block after the loop finishes, regardless of which CMP branch handled the site or how many intermediate clicks happened along the way — mirroring the existing `captureScrollPosition()`/`restoreScrollPosition()` pattern already used for OneTrust's more aggressive scroll-locking modals, but scoped to the whole dispatch rather than one CMP family. When nothing meaningful was focused beforehand (the common case — `<body>`, the page's default), the last-clicked element is blurred instead, releasing focus back to the neutral default rather than leaving it stranded. This is a `dom-handler.js` universal-file change (touches every CMP family that function dispatches to — OneTrust, Clickio, CookieYes, CookieHub, Truendo, Cookie Control by Civic, and everything else in `tryCMPsCore()`'s branch list) but purely wraps the existing dispatch in `try`/`finally`; no per-CMP branch logic changed. Live-verified via the real extension across `peterborough.gov.uk`, `help.uis.cam.ac.uk`, `childrenscommissioner.gov.uk` (Cookie Control by Civic), `diariomotor.com` (Clickio), `emeablog.msasafety.com` (CookieYes), `truendo.com` (Truendo), `monday.com` (CookieHub), and `cnbc.com` (OneTrust) — focus correctly lands back on `<body>` (or the prior element) in every case, no regressions. Not applied to `cmp-api-handler.js` (MAIN-world CMP API dispatch) or the iframe frame-handlers (`sp-frame-handler.js`, `cm-frame-handler.js`) — those have a much more re-entrant, multi-timer dispatch model without a single clean entry/exit point to wrap, and no report of the same symptom there yet. Sourcepoint's iframe-based flow (`Der Spiegel`) was spot-checked and is unaffected either way, since its clicks happen inside the iframe's own document, never touching the top frame's focus.
+
 ### CMP-scoped files (touch one CMP family)
 
 | File | CMP / Sites affected |
@@ -79,6 +83,7 @@ Use this to understand which sites share the same code path and will behave simi
 | `ft.com` | EU/UK | GDPR | Blocked in `HOST_RESTRICTIONS` for reject — iframe handler takes over |
 | `lemonde.fr` | EU | GDPR | Blocked in `HOST_RESTRICTIONS` for reject — site-specific handler takes over |
 | `bbc.com` | Global | GDPR + USNat | In `EXPLICIT_ONETRUST_CONTROL_HOSTS`; document-start cookie path preferred |
+| `marriott.com` | US | CCPA footer-only, no on-screen banner | Next.js SPA (`window.__NEXT_DATA__`). No banner ever renders for a normal US visit — OneTrust silently defaults consent to all-on, and the only surface is the persistent `#ot-sdk-btn` ("Tracking Preferences"/"Your Privacy Choices") footer link. Investigated 2026-09-05 after a user report of the modal repeatedly opening and auto-closing 4-5 times per page load on `reservation/rateListMenu.mi`. See the dedicated write-up below. |
 
 **Trigger for USNat direct path (new `executeOneTrustUSNatDirect`):**
 OneTrust is detected + no privacy-center opener button exists + visible toggles are present directly on the modal.
@@ -221,6 +226,55 @@ Mapped against this codebase's existing two Fides paths:
 - `MODAL` (a modal-only experience with no persistent banner, confirmed via source it doesn't auto-open without an explicit trigger like `Fides.showModal()`) and `HEADLESS` (no UI at all, by design) — neither depends on any visible element existing at all, so both are already covered by the existing notice-level `Fides.updateConsent()` API path (`Fides.experience.privacy_notices` is populated regardless of whether any UI ever renders) — this is exactly what the original 2026-08-09 ethyca.com investigation exercised, back when the site really was a bannerless config.
 - `PRIVACY_CENTER` — genuinely unhandled, and deliberately not built speculatively here: it's a fundamentally different pattern (a dedicated page/link a user navigates to, closer in shape to this codebase's existing Ketch/OneTrust privacy-center flows than to anything else in the Fides handler), and this project's own validation discipline is to verify against a real deployment rather than guess at a shape from documentation alone. No known live site using this component type has been found yet. Revisit if/when one is reported.
 
+### Transcend
+**Handler files:** `cmp-api-handler.js` (Tier 2 — API-only) + `rules/cmps.json` (detection only, no declarative actions)
+
+| Site | Region | Special notes |
+|------|--------|--------------|
+| `factsmgt.com` | US, non-VPN | No prior entry anywhere in this repo — added directly from a cold user request (no Consent-O-Matic/roadmap precedent), the same posture as the Fides case above. Script served from a `/cm-test/` (staging) CDN path — see the open gap below. |
+
+**Added 2026-08-11.** User asked directly for Transcend Consent Manager support with `factsmgt.com` as the example site — nothing pre-catalogued in `private/consent-o-matic-comparison-map.md` or `docs/cmp-roadmap.md` to import from, so this was built entirely from live probing, the same posture as the Fides episode documented above.
+
+Live-confirmed API shape (read from the real minified `airgap.js`, not guessed):
+- `window.airgap` (the consent engine) and `window.transcend` (the UI layer) both exist as real globals, loaded from `transcend-cdn.com/*/airgap.js`. `airgap.optIn(purposeNames)` / `airgap.optOut(purposeNames)` are the real API calls Transcend's own banner buttons use internally — confirmed by reading `optOut.toString()` (`e=>vm(e,zh(!1))`) and `optIn.toString()` (`e=>vm(e,zh(!0))`) rather than assuming the shape from documentation.
+- `airgap.getPurposeTypes()` returns a real, live, **stable vendor-wide taxonomy** baked into the SDK itself (`Analytics`, `Functional`, `Advertising`, `SaleOfInfo`, `FirstPartyAnalytics`, plus `Essential`/`Unknown`), each with `configurable`/`essential`/`showInConsentManager` flags — unlike Fides' per-deployer `notice_key`, no keyword classification was needed here, just filtering to non-essential + configurable purposes. Worth re-verifying this holds on a second, unrelated Transcend deployment before treating it as fully proven vendor-wide rather than merely "true on the one site checked."
+- **The visible banner renders inside a closed shadow root**, confirmed by exhausting every JS-side way to reach it: `document.querySelector('#transcend-consent-manager').shadowRoot` is `null`, `.innerHTML` is empty, `.getBoundingClientRect()` is `0x0` even while the banner is visibly on screen (the shadow host has `position:fixed` styling but zero-sized box of its own — the actual visible content is `position:fixed` *inside* the closed shadow tree, escaping the host's own box for layout purposes), and a full-document recursive text search for the banner's own copy ("This site uses cookies…") found nothing anywhere in `document`. `document.elementFromPoint()` at the banner's real on-screen coordinates correctly hit-tests back to `#transcend-consent-manager` (proving the shadow host really is there and really is what's rendering), while `document.querySelectorAll('*')`/`find`-style accessibility-tree search both come up completely empty — the strongest possible confirmation available without CDP-level shadow-piercing that a normal content script (or this browser tooling) doesn't have access to. Declarative selector clicking (`rules/cmps.json`, `dom-handler.js`) genuinely cannot reach this CMP's UI at all — a first for any CMP in this codebase; every prior "hard to reach" case so far (Fides' off-screen-transform banner, GoDaddy's shadow-hosted modal) was still open-shadow or otherwise selector-reachable once box/animation timing was accounted for.
+
+**Open verification gap, not silently glossed over.** On the one live site tested, the airgap.js bundle was served from a `/cm-test/013b1103-.../airgap.js` path — the `cm-test` segment strongly suggests a staging/QA deployment, not a clean production integration. Consistent with that: `airgap.getRegimes()` and `airgap.getPurposes()` both returned `{}` (no privacy regime bound to this browsing session) even after the CPRA banner was triggered and visibly on screen, and every `optOut()`/`optIn()` call — both direct JS calls and clicks aimed at the real on-screen button coordinates (confirmed via a debug coordinate grid overlaid on the page, since the closed shadow root makes it impossible to get an element reference to click programmatically) — logged `%cConsent Manager%c airgap.setConsent(): Authorization proof is untrusted` and left `getConsent()` unchanged. Whether this is an artifact specific to this one `cm-test` deployment (no bound regime) or a broader trust/authorization gate on `setConsent()` itself was not resolved — no second, independent Transcend deployment was available to cross-check against. The handler (`CMP_HANDLERS.Transcend` in `cmp-api-handler.js`) honestly reflects this: every failure path `return`s `false` rather than fabricate a success event, so on a deployment like this one it correctly does nothing and lets the coordinator fall through to `heuristic.js`, rather than falsely claiming the banner was handled. Custom mode is treated as a full reject, the same honest constraint already established for Sourcepoint/Fides TCF mode. Flagged in `private/human-validation-backlog.md` for a follow-up retest against a production (non-`cm-test`) Transcend deployment once one is found.
+
+**Sharper root-cause lead, found 2026-08-12 (still not fully resolved).** The second script tag loaded alongside `airgap.js` — `wp-content/plugins/Transcend-Plugin/src/js/privacy-button.js` — is **FACTS's own custom WordPress plugin**, not the Transcend CMP itself; it's glue code that wires a footer "Your Privacy Choices" link into the underlying Transcend SDK (creates the button/icon if missing, waits for `window.airgap` to exist, then shows/hides the button). Reading its source (rather than assuming what it does) surfaced two concrete, useful facts:
+- The plugin's own click handler calls `window.transcend.showConsentManager({ viewState })` — **not** `airgap.optOut()`/`optIn()` directly. This is the real, sanctioned way this site's own trusted integration opens the consent UI; even FACTS's own code never calls `setConsent`/`optIn`/`optOut` programmatically outside of a real click inside the (closed-shadow, unreachable) banner itself. That's a stronger signal than the `/cm-test/` path alone that this deployment may simply not support headless/programmatic consent-setting at all, by design — not only because it's staging.
+- `viewState` is chosen from a **custom, per-org regime key** read off `document.querySelector('script[data-regime]').getAttribute('data-regime')` — confirmed live as `nn-us-aora-oi` (the `nn-` prefix reads as "Nelnet", FACTS's parent company). This is **not** one of Transcend's standard vendor-detected regimes (GDPR/CPRA/LGPD/nFADP/US_DNSS, all of which also appear in the same airgap.js config blob) — it's a custom regime FACTS itself configured. That plausibly explains why `airgap.getRegimes()` returns `{}`: Transcend's SDK may only auto-populate that method for its own geo-detected standard regimes, not custom ones a deployer wires up separately through their own plugin logic, which would in turn explain why an un-scoped `optOut(purposeNames)` call (with no way to reference `nn-us-aora-oi` — no public API path for passing a regime into `optIn`/`optOut` was found) can't produce a valid "authorization proof" the same way the site's own regime-aware call does.
+
+Still not proven end-to-end — the question of whether a regime-scoped call would actually succeed remains open, since no documented public API for passing a custom regime key into `optIn`/`optOut` was found by reading the SDK source (only `showConsentManager({ viewState })`, which opens UI, does not set consent). Left as-is (handler still honestly returns `false`) rather than guessing at an unconfirmed API shape; updated here so the next person picking this up starts from "likely a custom-regime-scoping problem" instead of re-deriving the `/cm-test/` staging theory from scratch.
+
+**`Element.prototype.attachShadow` patch investigated and ruled out (2026-08-12) — the closed shadow root is defeatable, but doing so does not fix the underlying rejection.** Tested live via a standalone probe extension (not committed to this codebase) that patches `attachShadow` at `document_start` in the `MAIN` world — before any page script runs, the same timing guarantee `tcf-interceptor.js`/`gcm-injector.js` already rely on — forcing every `attachShadow({mode:'closed'})` call to `mode:'open'` instead. Confirmed live against factsmgt.com: `#transcend-consent-manager.shadowRoot` becomes directly accessible, exposing the real banner markup with plain, non-obfuscated classnames (`button`, `bottom-menu-item`) and the real "Accept all"/"Reject all"/"More choices" buttons. This is a genuinely new capability for this codebase — no prior CMP needed it (Fides' banner uses off-screen-transform, GoDaddy's shadow host is already open) — and it's mechanically sound: the technique works because JS itself calls `attachShadow`, so intercepting the call before the "closed" restriction takes effect gives a real, usable `ShadowRoot` reference regardless of what mode the caller requested.
+
+**Decisive negative result, not a reachability problem after all.** Clicking the *real* "Reject all" button obtained this way — not a coordinate guess, not an external `airgap.optOut()` call — still logged the identical `airgap.setConsent(): Authorization proof is untrusted` and left `getConsent()` completely unchanged before and after. This proves the blocker was never about reaching the UI: even Transcend's own button, wired to Transcend's own click handler, gets rejected on this deployment. Strengthens (doesn't just complement) the custom-regime-scoping theory two paragraphs up — whatever authorization mechanism `setConsent()` checks, it rejects this deployment's real, first-party click path too, not just external/programmatic callers.
+
+**Deliberately not implemented in the extension, cost outweighs a benefit that doesn't exist here.** Beyond not fixing anything, globally forcing `attachShadow` open would have to run at `document_start` matching `<all_urls>` — weakening closed-shadow-DOM encapsulation on *every* site the user visits, not just Transcend deployments, for content this extension has no reason to touch (password managers, payment widgets, or any other legitimately-closed component). Also worth noting for any future revisit: none of `dom-handler.js`'s existing click helpers (`clickFirstVisible`, `firstVisibleElement`, the generic declarative `executeActions()` path) traverse into shadow roots at all today — only `content/main.js`/`content/cm-frame-handler.js`'s independent `deepQuerySelector`/`deepQuerySelectorAll` copies do, and GoDaddy's handler reaches its (already-open) shadow root via explicit `host.shadowRoot` plumbing, not a shared helper — so even setting the security cost aside, using a captured/forced-open shadow root from dom-handler.js would need new shadow-aware plumbing there, not just the patch itself.
+
+### Portal Cookie Banner
+**Handler files:** `dom-handler.js` (`executePortalCookieBannerFlow`, dedicated branch — real per-category checkbox toggling, same shape as CookieYes/CookieHub) + `rules/cmps.json` (declarative `accept_all`/`reject_all` also present for documentation/dismissal-selector purposes, but `tryCMPs()` always takes the dedicated branch for `cmp.id === 'portalcookiebanner'`, same as the existing CookieYes precedent)
+
+| Site | Region | Special notes |
+|------|--------|--------------|
+| `lush.com/de/en` | EU (Germany market) | No prior entry anywhere in this repo. GDPR/EU cookie-category consent only — no CCPA/USNat surface observed on this deployment. |
+
+**Added 2026-08-11.** User asked directly for support with `lush.com/de/en` as the example — another cold-start case with nothing pre-catalogued to import from.
+
+**Naming caveat, stated honestly up front:** element ids observed (`#portal-cookie-banner` for the banner, `#portal-N` — an auto-incrementing id, e.g. `portal-1`, `portal-7` — for the preferences modal) suggest "Portal" is Lush's own name for a generic first-party DOM-rendering/portal utility their component library uses for anything mounted outside the normal tree (modals, tooltips, this banner), not an off-the-shelf third-party CMP product with many independent customers the way OneTrust/Cookiebot/Didomi are. It may not generalize beyond lush.com and other sites built on the same internal component library. Detectors are scoped to the concrete signals actually observed (`#portal-cookie-banner`, `[data-test="cookie__accept"|"cookie__reject"]`) rather than the generic `portal-N` pattern, which would be far too broad (any site using an unrelated "Portal" rendering utility for anything else could false-match).
+
+Live-verified end-to-end via the real extension (not just page JS in isolation):
+- **`reject_all`** — automated `tests/e2e:` `PASS`, reports `dom:portalcookiebanner:reject_all`, writes `lush-commerce-cookies={"necessary":true,"statistical":false,"chat":false}`.
+- **`accept_all`** — automated e2e `PASS`, reports `dom:portalcookiebanner:accept_all`, writes `lush-commerce-cookies={"necessary":true,"statistical":true,"chat":true}` — also confirmed live that this correctly gates real third-party tracking: GA (`_ga`/`_ga_*`), Microsoft Clarity (`_clck`/`_clsk`), and Pinterest (`_pin_unauth`) cookies only appear after Accept All, never after Reject All, proving the consent gate is real and not cosmetic.
+- **`custom`** — manually verified live (toggling the `#statistical` checkbox on, `#chat` left off, clicking the modal's own Save button) produces exactly `lush-commerce-cookies={"necessary":true,"statistical":true,"chat":false}`, matching the requested per-category state precisely. **Automated e2e for this path is currently blocked, not by a code defect:** three consecutive `tests/validate.js` runs against `lush.com`'s real preferences-modal chunk (a separate, lazily-loaded Next.js JS chunk beyond the initial banner) failed with `403`/`ChunkLoadError` from Lush's own CDN, consistent with rate-limiting from this session's repeated automated hits during research and testing — the exact same checkbox-find → classify → toggle → save mechanism, exercised manually against a normally-loading page, produced the correct cookie every time. Flagged in `private/human-validation-backlog.md` for a clean automated re-run later (spaced out from this session's testing volume) rather than claimed as fully proven by the harness.
+- **Reopen path** — footer "Cookie Preferences" button correctly reopens the preferences modal showing the previously-saved state (`#statistical`/`#chat` checkboxes reflecting the prior save, not reset), and reopening it does not re-trigger a save or create another activity entry.
+
+Category checkbox ids/labels observed on lush.com (`statistical`, `chat`) are this deployer's own configuration, not a stable vendor-wide taxonomy the way Transcend's purpose types are — there's no SDK-level enum to read here at all, since this looks like a first-party build. `classifyPortalCookieBannerCheckboxLabel()` classifies by keyword against each checkbox's own visible label text (the same approach already used for CookieHub/Fides elsewhere in this codebase), so it should generalize to other sites reusing the same banner component with differently-named categories rather than being hardcoded to lush.com's exact ids — not yet confirmed on a second site, since none was found.
+
+**A real, pre-existing false-positive bug surfaced and fixed along the way.** `content/cm-frame-handler.js` (the ConsentManager.net/DW frame handler, `all_frames: true`) has a generic body-text sniff (`isConsentManagerFrame()`, matching `/only necessary|necessary cookies|consentmanager/i` against `document.body.innerText`) intended to catch cross-origin ConsentManager iframes on DW-family sites. Lush's own unrelated banner copy literally contains the phrase "Necessary cookies", and its real "Reject non-essential" button then satisfies this handler's generic `text:reject` click selector — confirmed live: before excluding lush.com, this handler fired first and reported `consentmanager:frame` instead of the new dedicated flow, meaning the new Portal Cookie Banner code was never actually exercised even though the end result happened to look correct by coincidence (and would have been *wrong* for `accept_all`, since this generic handler has no concept of Lush's real accept button). Fixed the same way this file already handles BBC/Forbes/Bloomberg/NBC News/zoom.com/GitHub — added `www.lush.com`/`lush.com` to `CM_FRAME_EXCLUDED_SITES` — rather than loosening or special-casing the shared body-text/selector matching logic itself, which every DW-family site also depends on.
+
 ### Didomi
 **Handler files:** `cmp-api-handler.js` (Tier 2) + `dom-handler.js` + `rules/cmps.json` + `main.js → handleEuronews`
 
@@ -340,6 +394,31 @@ Consent persistence is not yet human-validated on either layer.
 | `godaddy.com` | US/global | Shadow DOM banner. Seen in Dutch (`/nl`). Multilingual button matching + positional fallback. Pending human validation. |
 | `afternic.com` | US | Full preference modal. Tested on `/forsale/sprout.com` without VPN. Pending human validation. |
 
+### TrustArc
+**Handler files:** `dom-handler.js` (`executeTrustArcFlow` and friends) + `rules/cmps.json` (detectors + `accept_all` only)
+
+Investigated 2026-08-12 after the user asked what CMP developers.redhat.com runs. `rules/cmps.json` already had a `trustarc` entry, but its `reject_all` action targeted selectors (`#truste-consent-required`, `.truste-option-button:first-child`) that don't exist anywhere in the live deployment — dead since whenever it was written, and invisible because TrustArc had zero entries in `tests/sites.json`.
+
+**Real shape, live-probed on developers.redhat.com:** the notice bar (`#truste-consent-track`, no-iframe mode via `js=nj`) is light DOM with only `#truste-consent-button` ("Accept All") and `#truste-show-consent2` ("More Options") — no direct reject at that level. Clicking "More Options" lazily attaches an **open shadow root** to a `.trustarc_newcm_container` host (old GWT preference-manager markup wrapped in shadow DOM) — the declarative action executor's plain `document.querySelector` can't reach in there, so reject/custom had to move to a code-backed handler, following the same shadow-DOM pattern as GoDaddy/Usercentrics.
+
+Inside the shadow root, each category is a `.cookiecat` card with an `<h3>` name and a `div.switch` holding two `span[role=button]` options (`aria-label="In {Category} Cookies"` / `"Out {Category} Cookies"`, `aria-pressed` reflecting current state — read this back instead of the internal `on`/`off`/`active` CSS class names, which don't map onto semantic state the way they read). `a.declineAllButtonLower` bulk-declines and auto-submits; `a.submit` saves manual toggle changes; both surface a "Preferences Submitted" confirmation with `a.close`.
+
+**Two real bugs found only by running this through the actual extension, not just manual clicks (2026-08-12):**
+- The one-click "Decline All" shortcut is not always rendered actionable — present and clickable in an interactive manual session, but `display:none` (confirmed via full computed-style/ancestor dump) when driven through the real extension's retry loop. Root cause unconfirmed (region/config gating vs. some interaction-order dependency) — rather than assume it's always available, `reject_all` now falls back to the same manual per-category toggle-to-Out + Submit path `custom` mode uses whenever the shortcut isn't visible.
+- The retry loop that re-invokes the whole dom-handler flow re-clicked "More Options" on every attempt while a previous click's shadow root was still loading, and TrustArc spawns a **new** `.trustarc_newcm_container` host per click rather than reusing one — so `document.querySelector` (first-match) kept finding a stale/empty host and re-clicking, never patiently waiting out a genuinely slow cold load. Fixed by treating "a host already exists" as "don't click again, just keep polling every host for one with real content" instead of bailing.
+
+Category naming is deployer-specific, not a stable vendor convention (per the general TrustArc/Fides precedent in this doc) — on redhat.com, "Functional Cookies" describes itself as covering analytics/performance use, and "Advertising Cookies" covers ad targeting/sharing; only these two are ever toggleable, "Required" is locked. `custom` maps `functional || analytics` → the Functional toggle, and `advertising && ccpaDoNotSell === false` → the Advertising toggle (fail-safe: an unset/uncertain do-not-sell signal keeps advertising off, matching the existing CookieScript convention rather than a bare negation).
+
+Live-verified via the real extension (`node tests/validate.js --site="Red Hat Developer"`, non-VPN/US): `reject_all` (Decline All fallback path), `accept_all`, and `custom` (including the `ccpaDoNotSell: true` hybrid case forcing Advertising off) all dismiss the banner and record the correct method. Manually cross-checked the resulting cookies (`notice_gdpr_prefs`) and the reopened preference panel's own `aria-pressed` state against a hand-driven custom toggle (Functional In / Advertising Out) — matched exactly, and reopening via the persistent footer "Cookie preferences" link showed the durable saved state rather than resetting it.
+
+**Not yet validated:** EU/VPN session (TrustArc's `behaviorManager: "eu"` config suggests redhat.com may already apply GDPR-style opt-in globally, but this is unconfirmed), and whether the "Decline All" visibility gating correlates with region. A 2026-08-15 attempt got an inconclusive `SKIP` (no banner at all) rather than a real pass/fail — likely TrustArc's server-side session/IP tracking already had that VPN exit node down as "already seen," independent of local cookie/localStorage state. See `private/human-validation-backlog.md`.
+
+**Third real bug, caught live by the user after reloading the rebuilt extension (2026-08-15):** reject/custom correctly dismissed the banner but the popup's activity counter never incremented. `executeTrustArcRejectOrCustom` was blocking its return on waiting for and dismissing TrustArc's "Preferences Submitted" confirmation popup — a purely cosmetic step, since the cookie is already saved synchronously by the decline/submit click itself — but `dom-handler.js`'s `runDOMHandler()` gives every CMP a single hard 10s budget (`DOM_TIMEOUT_MS`) for the whole detect-through-report cycle. On a slow cold shadow-DOM load, the trailing confirmation-dismissal wait could push past that deadline, so `main.js` never received a result to report even though the click had already succeeded. Fixed by returning immediately after the decline/submit click and dismissing the confirmation in the background (not awaited before returning). Verified: `reject_all` and `custom` now both show "activity recorded" in `node tests/validate.js --site="Red Hat Developer"`.
+
+| Site | Region | Special notes |
+|------|--------|--------------|
+| `developers.redhat.com` | US (non-VPN) | Shadow-DOM preference manager under `.trustarc_newcm_container`. Reject/custom code-backed; accept_all stays a plain declarative light-DOM click. EU/VPN not yet tested. |
+
 ### Consentmo
 **Handler files:** `dom-handler.js` + `rules/cmps.json`
 
@@ -365,9 +444,24 @@ Consent persistence is not yet human-validated on either layer.
 `realmaker.de` did not surface a fresh banner in the same pass, so keep additional Borlabs targets on the watch list.
 
 ### Cookie Wow
-**Handler files:** `dom-handler.js` + `rules/cmps.json`
+**Handler files:** `dom-handler.js` (`executeCookieWowFlow`, `setCookieWowCategoryState`) + `rules/cmps.json`
 
-Public live target still needed for stable regression coverage. Generic analytics/marketing toggle handling is implemented.
+| Site | Region | Special notes |
+|------|--------|--------------|
+| `techsauce.co` | TH/PDPA | Live-verified 2026-08-15 via a real headed `tests/validate.js` run (`dom:cookiewow:custom`). |
+
+**Live verification (2026-08-15).** The roadmap's prior note ("Vendor/help pages probed during this pass did not expose a live consent surface") was accurate as far as it went — `cookiewow.com` and `help.cookiewow.com` are marketing/support pages, not real deployments, and neither shows a banner. The fix was finding an actual customer: `cookiewow.com/en`'s own client-testimonials section names `techsauce.co` (Techsauce, a real Thai tech-media publisher) as a customer, and that site does load the real widget (`cookiecdn.com/cwc.js`, `.cwc-*` markup).
+
+Confirmed live end-to-end:
+- Actionable surface: `.cwc-banner-container` / `.cwc-consent-summary-container`, with `.cwc-accept-button` ("ยอมรับทั้งหมด") and `.cwc-setting-button` ("การตั้งค่าคุกกี้") both visible on first load.
+- Settings panel (`.cwc-category-item` × 3: necessary/analytics/marketing) opens correctly on `.cwc-setting-button` click. Both toggleable categories default to **off** already, and each is independently click-toggleable via its `.cwc-switch` — confirmed with a real synthetic click before adding the test.
+- Category title text matches `COOKIEWOW_ANALYTICS_PATTERNS`/`COOKIEWOW_MARKETING_PATTERNS` exactly: `คุกกี้ในส่วนวิเคราะห์` (analytics) and `คุกกี้ในส่วนการตลาด` (marketing).
+- Save button `.cwc-save-setting-wrapper button` reads "ยืนยันตัวเลือกของฉัน" ("Confirm my choices").
+- `tests/sites.json`'s `Techsauce (TH/PDPA)` entry (`preference: "custom"`, analytics on / marketing off) passed with `dom:cookiewow:custom`, banner dismissed, and `chrome.storage.sync.categoryPreferences` confirmed matching the request before the harness accepted the run — this proves real per-category persistence, not just banner dismissal.
+
+**Headless gap, real and reproducible:** the identical site/config fails with `SKIP — No banner detected (already consented or geo-gated)` under `npm run test:e2e` (headless) but `PASS`es cleanly under `npm run test:e2e:headed`. Cookie Wow appears to suppress its banner for automated/headless browser fingerprints. Anyone re-running this regression target must use headed mode, or the SKIP will be silently misread as "nothing to test" rather than "wrong mode."
+
+No footer/settings reopen path was found on this install — nothing further to verify there.
 
 ### CookieHub
 **Handler files:** `dom-handler.js` (`executeCookieHubFlow`) + `rules/cmps.json`
@@ -402,9 +496,17 @@ Fixed by adding `#cookie-law-info-bar` / `.wt-cli-cookie-bar-container` / `#cliS
 | Site | Region | Special notes |
 |------|--------|--------------|
 | `cookiecontrol.com` | US/global | Public banner is visible and the generic handler is implemented, but automated validation currently hits an anti-bot challenge. |
-| `help.uis.cam.ac.uk` | EU | Targeted live e2e passed on Sunday, July 19, 2026 both without VPN and with the Browsec profile (`dom:cookiecontrolcivic:custom`). |
-| `peterborough.gov.uk/cookies` | EU | Visible Civic banner is still present and dismissible, but the July 19 non-VPN run recorded `consentmanager:frame:deferred`, so keep an eye on handler overlap before broadening claims. |
-| `childrenscommissioner.gov.uk/privacy/cookies/` | EU | Targeted live e2e failed reproducibly on Sunday, July 19, 2026 with the banner still visible in custom mode. |
+| `help.uis.cam.ac.uk` | EU | Targeted live e2e passed on Sunday, July 19, 2026 both without VPN and with the Browsec profile (`dom:cookiecontrolcivic:custom`). Re-passed after the 2026-08-12 fix below with no regression. |
+| `peterborough.gov.uk/cookies` | EU | Fixed 2026-08-12 — see below. Now correctly reports `dom:cookiecontrolcivic:custom` instead of the previous false-positive `consentmanager:frame:deferred`. |
+| `childrenscommissioner.gov.uk/privacy/cookies/` | EU | Fixed 2026-08-12 — see below. All three preference modes (reject_all/accept_all/custom) now live-verified. |
+
+**Reject/custom finalize fix (2026-08-12).** `docs/cmp-roadmap.md` listed this as the #2 "Finish First On Existing Families" priority: `childrenscommissioner.gov.uk` failed reproducibly in custom mode, and `peterborough.gov.uk` showed handler overlap with `consentmanager:frame:deferred`.
+
+- **Root cause, confirmed live.** `executeCookieControlCivicFlow()` correctly opens the preference panel and sets each category toggle via `setCookieControlCivicOptionalInputs()` (which matches on full section text — `/\banalytics?\b|\bstatistics?\b|.../i` etc. — not just the header, so it already handled this site's plain "Google Analytics"/"Marketing" headers correctly, unlike the narrower per-category `setCheckboxStateInVisibleSection()` calls that expect verbose phrasing like "Analytical cookies" and return `null` here). The real bug was in `finalizeCookieControlCivicPreferences()`, the shared save/close step: it only knew how to close the panel via `#ccc-dismiss-button` or `.ccc-close-button`, and returned `false` immediately if neither was found — before ever trying the `controller.hide()` JS-API fallback or the `#ccc-close` click that the function already had code for further down. childrenscommissioner.gov.uk's deployment exposes neither `#ccc-dismiss-button` nor `.ccc-close-button` — only a plain `#ccc-close` button — so every custom/reject attempt bailed with the toggles correctly set but never saved, leaving the banner up.
+- **Fix:** each close mechanism (`#ccc-dismiss-button`/`.ccc-close-button` → `controller.hide()` → `#ccc-close`) now falls through to the next on failure instead of returning early on the first miss. Behavior-preserving for any site where the first mechanism already worked (e.g. `help.uis.cam.ac.uk`) — live-verified no regression there.
+- **Peterborough's handler overlap explained, not a separate bug.** Once `executeCookieControlCivicFlow()` silently failed and returned `false`, `tryCMPs()` fell through past `cookiecontrolcivic` to a later false-positive match from the generic ConsentManager/DW frame handler (`consentmanager:frame:deferred`). With the real handler now completing successfully, it wins first and `peterborough.gov.uk` correctly reports via `dom:cookiecontrolcivic:custom`.
+- **A dangerous false fix was ruled out, not shipped.** `#ccc-recommended-settings` ("I Accept Cookies" — the same id `rules/cmps.json`'s declarative `accept_all` action already uses, and also the button inside this site's preference panel) looked like a plausible fallback save/close control. Live-verified via direct cookie inspection that it is **not** a "save current selection" button: toggling only Analytics on and clicking it wrote `{"analytics":"accepted","marketing":"accepted"}` — it unconditionally accepts every category regardless of the toggle states set moments earlier. Using it as a close fallback would have silently turned real reject/custom selections into accept-all. `#ccc-close`, by contrast, was live-verified to preserve exactly the toggle state set beforehand (`{"analytics":"accepted"}` only, with marketing correctly omitted after leaving it off).
+- Live-verified via the real extension across `reject_all`, `accept_all`, and `custom` on `childrenscommissioner.gov.uk`, plus regression passes on `help.uis.cam.ac.uk` and `peterborough.gov.uk`, all via `tests/validate.js`.
 
 ### Truendo
 **Handler files:** `dom-handler.js` + `rules/cmps.json`
@@ -417,13 +519,34 @@ Fixed by adding `#cookie-law-info-bar` / `.wt-cli-cookie-bar-container` / `#cliS
 `laola1.at` did not surface a fresh banner in the sampled session, so keep a second-family retest on the backlog.
 
 ### Clickio
-**Handler files:** `dom-handler.js` + `rules/cmps.json`
+**Handler files:** `dom-handler.js` + `rules/cmps.json` + `main.js` (`ACCEPT_OR_WARN_SITES`, host override only)
 
 | Site | Region | Special notes |
 |------|--------|--------------|
-| `diariomotor.com/diariomotor-sin-cookies/` | EU | Targeted live e2e failed reproducibly on Sunday, July 19, 2026 with the banner still visible in custom mode. |
+| `diariomotor.com` | EU | **Corrected 2026-08-12 (see "Reclassified" note below).** Accept-only via `ACCEPT_OR_WARN_SITES`. accept_all is genuinely free and live-verified; reject/custom is honestly reported as unsupported rather than claimed as working. |
+| `mundokodi.com` | EU | Untouched throughout. Shares the same paid-decline-button pattern in `ACCEPT_OR_WARN_SITES` as diariomotor.com, but was not live-verified either way — do not assume it does or doesn't have the same redirect-on-reject behavior without checking. |
 
-`atelevisao.com` did not surface a fresh banner in the same pass, so keep Clickio out of broad support claims for now.
+`atelevisao.com` still does not surface a fresh banner from this non-VPN environment (likely EU-geo-gated) — left as an honest, unverified gap, not claimed as passing.
+
+**Reject/custom fix + regression-target correction (2026-08-12).** `docs/cmp-roadmap.md` listed this as the #1 "Finish First On Existing Families" priority: `diariomotor.com/diariomotor-sin-cookies/` failed reproducibly in custom mode with the banner still visible.
+
+- **The regression target itself was wrong.** Live-verified (twice) that `diariomotor.com/diariomotor-sin-cookies/` — the site's own "pay to skip cookies" landing page — never renders `#cl-consent` at all; Clickio's scripts load but no banner appears there. The real Clickio banner is on the homepage and normal article pages. `tests/sites.json`'s `Diariomotor Clickio` entry now points at `https://www.diariomotor.com/` instead.
+- **Two independent bugs in the shared `executeClickioFlow()`/`applyClickioAllOffAcrossTabs()` path, confirmed live:**
+  1. The per-category checkbox matching (`.cl-consent-node-h4` title text against English-only regexes like `/store and\/or access information on a device/i`) never matches on this es-ES deployment — live inspection found `.cl-consent-node-h4` doesn't exist anywhere in this deployment's DOM at all, in any language, so `appliedCount` was always 0. The code then unconditionally called `applyClickioAllOffAcrossTabs()` for any non-accept_all preference (already the existing, intentional "custom = full reject when granular can't be verified" behavior, same precedent as spiegel.de's Sourcepoint privacy manager and Fides' TCF mode) — but that call's success was never factored into the gate, so even a fully successful bulk "disable all" click still hit `if (appliedCount === 0 ...) return false;` and the flow bailed before ever clicking Save.
+  2. `applyClickioAllOffAcrossTabs()`'s own tab-switching was broken on real deployments: it looked for `.cl-consent-tabs__item` (doesn't exist on this site — live inspection found 0 matches) and `[title="Legitimate interest"]`/`[title="Manage partners"]` (English-only; this site's actual tab `title` attributes are the *localized* label, e.g. `title="Interés legítimo"`). The real, stable, language-independent hook — confirmed live — is `data-role="b_tab"` on each of the three tab nav links (Purposes/Legitimate interest/Manage partners, regardless of language). Without it, only the already-active first tab's "disable all" ever got clicked, silently leaving Legitimate Interest and Partner processing at their opted-in defaults even when the fix above landed.
+- **A real safety bug, found while fixing the above:** the "open preferences" click used `.cl-consent__btn--outline`, a class shared by *three* controls on this site — the real settings opener (`data-role="b_options"`, "Gestionar opciones"), a hidden resurface link, and, critically, the first-layer paid decline link itself (`data-role="b_decline"`, "Rechazar por 0.99€/mes" — Reject for €0.99/month). `clickFirstVisible` picks the first visible DOM match, which was this paid decline link, not the real settings opener — meaning a reject/custom request could have clicked into a paid subscription control instead of opening the free preference center. Fixed by targeting `data-role="b_options"` explicitly, with a paid-text guard (`clickioLooksLikePaidAction()`) as a fallback for any older Clickio deployment without `data-role` attributes.
+- **A related correctness bug in the Save step:** the save-button selector `.cl-consent__btn.cl-consent__btn--outline.cl-consent-node-a` actually matches `data-role="b_save_all"` ("Aceptar todo"/Accept all), not `data-role="b_save"` ("Aceptar lo seleccionado"/Save selected) — both share that class combination. Had the flow ever reached the save step before fix (1) above, it would have silently accepted everything regardless of the reject/custom toggles just set. Now targets `data-role="b_save"` explicitly.
+- **The free reject path itself, live-verified end-to-end via manual DOM interaction before writing any code:** open the banner → click "Gestionar opciones" (`b_options`, not the paid "Rechazar por 0.99€/mes" `b_decline` link) → click "Deshabilitar todo" (`data-role="alloff"`) in each of the 3 tabs (Objetivos/Interés legítimo/Administrar socios, switched via `data-role="b_tab"`) → click "Aceptar lo seleccionado" (`data-role="b_save"`). This produced a real `__lxG__consent__v2` IAB TCF cookie with all purposes rejected — confirmed via direct cookie inspection, not just visual banner dismissal.
+- **`main.js`'s `ACCEPT_OR_WARN_SITES` override removed for this host.** `www.diariomotor.com` had an explicit honest-warning entry here (`reason: "This Clickio wall currently offers accepting cookies or a paid consentless path. Reject/custom preferences are not available here without the subscription flow."`) that ran *before* `dom-handler.js`'s generic `tryCMPs()` ever got a chance, short-circuiting all CMP handling and reporting `REPORT_UNSUPPORTED_SITE` for every reject/custom request regardless of what `executeClickioFlow` could do. This was a reasonable conclusion at the time it was written — the paid decline link in the banner is genuinely misleading — but it missed the free reject path documented above. Removed so this host now routes through the generic, now-fixed Clickio family path for all three preference modes. `mundokodi.com`'s identical-looking entry was deliberately left in place — same visible pattern, but not independently live-verified, so it should not be assumed fixed by association.
+- Live-verified via the real extension (`tests/validate.js`) across all three preference modes (`reject_all`, `accept_all`, `custom`) on `diariomotor.com`, plus `npm run test`/`npm run verify` for no regressions elsewhere.
+
+**Reclassified back to accept-only, same day (2026-08-12).** A user tested the fix above live and reported two things: after "successfully" rejecting, the site redirected into a paywall requiring accept-or-subscribe; and revisiting the homepage afterward showed the banner again but the extension no longer handled it.
+
+- **The free reject path above is real but doesn't get you what you actually want.** Re-verified live: clicking through the exact free path documented above (`b_options` → disable-all across all 3 tabs → `b_save`, "Aceptar lo seleccionado") does write a real reject TCF string — but the site's own script then redirects `location.href` to `/diariomotor-sin-cookies/` (the subscription-upsell landing page that was mistaken for a broken regression target in the fix above — it's actually the destination this exact flow sends you to), instead of returning you to the article you were reading. Confirmed via a clean side-by-side test: clicking `data-role="b_save_all"` ("Aceptar todo", accept everything) never redirects and keeps you on the page; clicking `data-role="b_save"` ("Aceptar lo seleccionado", used for any reject/custom selection) always redirects, regardless of which categories were toggled. This is a deliberate site-level behavior, not something click-automation can route around — the only free control that keeps you on your content is the one that accepts everything.
+- **Reject also doesn't stick.** Separately confirmed live: after accepting, revisiting the same homepage URL does not re-show the banner (the site honors the accept decision). After rejecting, revisiting the exact same homepage URL — with the real reject cookie still present and unexpired — shows the full banner again anyway. Practically, a user who rejects gets re-prompted on every single page view with no way to actually read content without repeatedly refighting the same wall, while a user who accepts is left alone. This is the CMP-level analogue of a consent-or-pay wall even though a technically-free reject API call exists underneath it.
+- **Verdict:** per `AGENTS.md`'s "do not overclaim support when a site really requires accept, subscription, or login," reject/custom on this host does not qualify as supported even though the underlying click sequence completes without error. `www.diariomotor.com` was re-added to `ACCEPT_OR_WARN_SITES` in `main.js`, with `reason` text describing the redirect-to-paywall behavior specifically (not the earlier, now-inaccurate "reject preferences are not available" wording — they *are* available, they just don't get you your content). `acceptSelectors` was updated to include `[data-role="b_agree"]` alongside the pre-existing text/class selectors. `tests/sites.json`'s `Diariomotor Clickio` entry moved back to the `tier: "n/a"`, empty-selectors pattern used for other honest consent-or-pay sites (Corriere della Sera, Il Sole 24 Ore, La Stampa, Il Messaggero) rather than asserting a preference mode automatically.
+- **The underlying `executeClickioFlow`/`applyClickioAllOffAcrossTabs` fixes above were not reverted and remain correct** — the locale-blind matching, broken tab-switching, ambiguous open-preferences selector, and ambiguous save-button selector were all real, generic bugs independent of this site's specific redirect behavior. They stay fixed for the benefit of any other Clickio deployment that doesn't punish reject/custom the way this one does (`mundokodi.com` is a candidate but unverified either way).
+- Live-verified via manual DOM interaction (both the redirect-on-reject and the accept-is-sticky/reject-isn't-sticky behaviors) before writing any code, then via the real extension (`tests/validate.js`) that `accept_all` still auto-completes cleanly (`site_specific:accept_all`) and `reject_all` correctly leaves the banner untouched rather than falsely reporting success.
 
 ### cookiesjsr
 **Handler files:** `dom-handler.js` + `rules/cmps.json`
@@ -436,9 +559,27 @@ Fixed by adding `#cookie-law-info-bar` / `.wt-cli-cookie-bar-container` / `#cliS
 Generic settings-panel handling is implemented via tab traversal (`performance`, `tracking`, `video`).
 
 ### privacymanager.io
-**Handler files:** `dom-handler.js` + `rules/cmps.json`
+**Handler files:** `dom-handler.js` (`executePrivacyManagerFlow`, `executeAdoptBannerFlow`, `setPrivacyManagerSliderState`) + `rules/cmps.json`
 
-Generic slider-based handling is implemented. Public live target still needed for stable regression coverage.
+`executePrivacyManagerFlow` actually covers three visually distinct sub-surfaces under one handler, with different evidence status for each:
+
+1. **Simple LGPD accept banner** (`.banner-lgpd-consent__accept`, `.push-notification--accept-button`) — live-validated, see `uol.com.br`/`terra.com.br` in `docs/site-support-matrix.md`'s Brazil/LGPD section. Accept-only in practice: there is no visible reject/custom control in this banner shell, so reject/custom requests silently fall through to the generic Angular slider path below, which has never been confirmed to exist on either site.
+2. **AdOpt-branded banner** (`#cookie-banner`, `#adopt-accept-all-button`) — live on `exame.com`, but genuinely flaky on reject (see below), not a clean regression target.
+3. **Generic Angular Material slider panel** (`#manageSettings`, `#saveAndExit`, `.notice-title`, `.mat-dialog-title.confirmationDialogTitle`, `#mat-slider`) — **zero live confirmation as of 2026-08-15**, see the search writeup below.
+
+**2026-08-15 search for a live Angular-slider target.** The roadmap's "Finish First" item 3 called this out as needing a stable public regression target. A 2022 DuckDuckGo `privacy-configuration` bug report (issue #334, "privacymanager.io breakage") named four real sites that broke when `privacymanager.io` requests were blocked: `diepresse.com`, `weer.nl`, `pickmypostcode.com`, `geenstijl.nl`. Re-checking all four live, four years later:
+
+- `pickmypostcode.com` — loads fine, but shows no `privacymanager`/`launchpad` script and none of the target selectors; it has moved to a different (uncatalogued) consent stack.
+- `weer.nl` — loads fine, but now runs **Didomi** (`window.Didomi`, `sdk.privacy-center.org`), not privacymanager.io.
+- `diepresse.com` and `estadao.com.br` (a separately-suspected Brazilian Launchpad target from `docs/site-support-matrix.md`'s Brazil pass) both **hung indefinitely** in this session's browser tooling (`navigate` timed out at 300s on repeated attempts, including a fresh tab) — could not be checked at all. `theverge.com`, the flagship Launchpad-adjacent site from earlier passes, timed out the same way. Whether this is bot-detection against the automation stack or a genuine load-time problem on these specific properties is unknown; either way, none of the three could be fingerprinted this session.
+- `geenstijl.nl` — could not be fetched at all (network-level block on the fetch tool used to pre-check reachability before spending a browser timeout on it).
+- `e-core.com` — previously documented (June 2026) as an "AdOpt / HubSpot hybrid" with Launchpad scripts present. Re-checked live 2026-08-15: **no Launchpad/privacymanager script is present anymore**, only `tag.goadopt.io` (pure AdOpt). This site appears to have removed Launchpad entirely since it was last catalogued.
+
+Net result: the classic Angular slider surface this handler was built to support could not be located on any live, checkable site in this pass. It may still exist somewhere in LiveRamp's real customer base, but four independent 2022-era leads and one previously-documented site all came up empty or unreachable. Flagged in `private/human-validation-backlog.md` as an open follow-up — a differently-sourced lead (LiveRamp's own public customer list/case studies, rather than a 2022 breakage report) is the likely next step, plus retrying `diepresse.com`/`estadao.com.br`/`theverge.com` from an environment where they don't hang.
+
+**AdOpt sub-path reproduced live 2026-08-15 (non-VPN), confirming the existing "needs investigation" status is still accurate:** clicking `exame.com`'s real "Do not sell" button does set a genuine `AdoptConsent` cookie recording the opt-out choice, but `#cookie-banner` itself never hides or changes state afterward — it stays fully visible and interactive, pixel-identical to before the click. "Accept" does not have this problem; only reject exhibits it. This means `waitForDismissal()` correctly times out and the flow reports failure (matching the documented `visible=none`-style non-VPN failures) — this is genuine AdOpt-side behavior on this deployment, not a selector or timing bug in `executeAdoptBannerFlow`. A real fix would need a different signal than DOM-visibility to confirm the reject succeeded (e.g. polling the `AdoptConsent` cookie itself), which is a larger scoped change than this pass covered — left as-is rather than guessing at a workaround without live confirmation it actually resolves the underlying flakiness.
+
+**AdOpt (routed through this family via `executeAdoptBannerFlow`):** `exame.com`'s reject_all failed consistently (`recorded=none`, banner never dismissed) — fixed 2026-08-15. The button-text regex only matched `/não vender/i` (infinitive "vender", "to sell"), but the real button reads **"Não venda"** (imperative "venda") — a word-form mismatch, confirmed via a live DOM dump of the banner's actual buttons. Fixed to `/n[ãa]o vend[ae]r?/i`, matching both word forms and the accent-free variant. Verified 3/3 on both `Exame (BR/AdOpt Reject)` and `Exame (BR/AdOpt Accept)`.
 
 ### Iubenda
 **Handler files:** `cmp-api-handler.js` (Tier 2) + `dom-handler.js` + `rules/cmps.json`
@@ -619,11 +760,15 @@ Sites marked 🔵 are lower risk but worth a spot-check if time allows.
 | `rules/cmps.json` (Shopify entry) | ceespronkstore.com | — |
 | `rules/cmps.json` (Complianz entry) | qualityminds.com | — |
 | `rules/cmps.json` (Cookie Information entry) | cookieinformation.com | — |
-| `rules/cmps.json` (Cookie Control by Civic entry) | cookiecontrol.com, help.uis.cam.ac.uk, childrenscommissioner.gov.uk | peterborough.gov.uk/cookies |
+| `rules/cmps.json` (Cookie Control by Civic entry) / `finalizeCookieControlCivicPreferences` | help.uis.cam.ac.uk, childrenscommissioner.gov.uk, peterborough.gov.uk/cookies | cookiecontrol.com |
+| `rules/cmps.json` (Clickio entry) / `executeClickioFlow` / `applyClickioAllOffAcrossTabs` | diariomotor.com | atelevisao.com (EU-geo-gated; may not surface a banner outside VPN) |
+| `main.js` (`ACCEPT_OR_WARN_SITES`) | Only the one host each entry covers | mundokodi.com (shares diariomotor.com's pre-fix pattern but is not independently verified — do not assume it should be removed too) |
 | `rules/cmps.json` (Sourcepoint entry) | spiegel.de | theguardian.com, ft.com |
 | `rules/cmps.json` (Fides entry) / `cmp-api-handler.js` (`CMP_HANDLERS.Fides`) | nytimes.com | wired.com |
+| `rules/cmps.json` (Transcend entry) / `cmp-api-handler.js` (`CMP_HANDLERS.Transcend`) | factsmgt.com | — |
+| `dom-handler.js` (`executePortalCookieBannerFlow`) / `rules/cmps.json` (Portal Cookie Banner entry) | lush.com/de/en | — |
 | `rules/cmps.json` (Didomi entry) | euronews.com | — |
-| `rules/cmps.json` (ConsentManager entry) | dw.com, bernstein-sanitarios.pt | — |
+| `rules/cmps.json` (ConsentManager entry) / `cm-frame-handler.js` | dw.com, bernstein-sanitarios.pt | lush.com/de/en (must NOT be handled by cm-frame-handler — see `CM_FRAME_EXCLUDED_SITES`) |
 | `dom-handler.js` (`executeCookieHubFlow`) / `rules/cmps.json` (CookieHub entry) | monday.com | semrush.com, yotpo.com, plugins.jetbrains.com |
 | `dom-handler.js` (`executeCookieYesFlow`) | emeablog.msasafety.com (modern `.cky-*` markup) | iabeurope.eu (legacy markup, needs EU IP/VPN) |
 | `sp-frame-handler.js` | theguardian.com, ft.com | spiegel.de |
@@ -934,3 +1079,943 @@ Core String's own vendor-consent range — the appended segment is an honestly-e
 disclosed" declaration, not fabricated vendor-level data. This keeps the emitted TC string
 spec-valid post-enforcement without overclaiming vendor disclosure tracking this extension
 doesn't do.
+
+## marriott.com — CCPA modal repeatedly opening and auto-closing (2026-09-05)
+
+**User report:** on `https://www.marriott.com/reservation/rateListMenu.mi` (hotel search
+results), the OneTrust popup keeps appearing and automatically closing 4-5 times per page load,
+from a US session with no VPN.
+
+**Live investigation findings (via the in-app browser, no VPN, US session):**
+
+- `marriott.com` is a Next.js SPA (`window.__NEXT_DATA__` is present), so `cmp-api-handler.js`'s
+  `isSPA()` check routes it through the scheduled-poll retry path — `tryHandlers()` fires
+  unconditionally at bootstrap plus fixed checkpoints at 120/400/1200/2500ms (prefs re-check) and
+  300/800/1800/3500/6000/10000ms (SPA schedule), roughly 10 separate invocations across one page's
+  lifetime, each of which re-attempts the OneTrust flow if `_handled` is still `false`.
+- A fresh (cookie-cleared) visit shows **no on-screen OneTrust banner at all** for a normal US
+  visitor: `interactionCount=0` and the `OptanonConsent` cookie already carries an all-on default
+  (`groups=1:1,3:1,4:1,6:1`) that OneTrust set silently, without ever rendering UI. The only
+  consent-related control anywhere on the page is a persistent footer link with
+  `id="ot-sdk-btn"` / class `ot-sdk-show-settings`, labeled "Tracking Preferences" (Marriott's
+  copy for OneTrust's standard "Your Privacy Choices" opener), which is present on every page load
+  regardless of consent state — it is not conditional on a banner being shown.
+- `hasAnyOneTrustPrivacyChoicesEntry()` (used by `shouldUseOneTrustPrivacyCenterOptOut()` to decide
+  whether to run the CCPA opt-out flow at all) checks only for the *DOM presence* of this opener,
+  not whether anything is actually visible on screen. Since the opener is always present, the
+  reject/opt-out flow (`handleOneTrustPrivacyCenterReject`) is attempted on every scheduled
+  `tryHandlers()` retry, and — because nothing was on screen to begin with —
+  `openOneTrustPreferenceCenter()` clicks the real, visible footer link to open real, user-visible
+  UI that would not otherwise have appeared.
+- Manually opening the preference center and calling the real
+  `window.OneTrust.UpdateConsent('Category', '3:0')` / `'4:0'` / `'6:0'` API confirmed the
+  underlying consent write completes and is reflected in the `OptanonConsent` cookie within about
+  1 second on this site — the OneTrust API path itself is reliable here. Marriott's category rows
+  use bare numeric `data-optanongroupid` values (`1`, `3`, `4`, `6`) rather than the more common
+  `C000x` convention, which happens to line up correctly with the same bare-numeric keys OneTrust
+  writes into the `OptanonConsent` cookie's `groups=` field, so the extension's group-ID matching
+  (`expectedOneTrustConsentGroupsForPrefs` / `waitForOneTrustConsentGroups` in `main.js` and
+  `cmp-api-handler.js`) is not a mismatch here.
+- What was missing: nothing in `handleOneTrustPrivacyCenterReject` / `handleOneTrustPrivacyCenterAccept`
+  prevented re-clicking that footer opener on a *later* scheduled retry if the first attempt's
+  completion signal (`waitForOneTrustConsentGroups` / `finalizeOneTrustHandled`'s
+  `waitForDismissal`) missed its timeout window — plausible on `rateListMenu.mi` specifically,
+  a heavy, continuously-mutating live-pricing/personalization page, even though the underlying
+  `UpdateConsent`/`RejectAll` call had almost certainly already committed. Each later retry then
+  re-opened the same real, on-page UI, producing the reported repeated open/close flicker. This is
+  the same class of problem already solved once for `privacy.thewaltdisneycompany.com` in
+  `handleDisneyPrivacyChoices()` (a persistent-UI page with no natural dismissal signal, fixed by
+  marking `_handled = true` directly after a successful click rather than waiting on
+  `waitForDismissal`), but that fix was host-specific and never generalized to the shared
+  `handleOneTrustPrivacyCenterReject`/`Accept` path that footer-only CCPA sites like Marriott hit.
+
+**Fix applied (`content/cmp-api-handler.js`):** a first attempt used a hard one-shot
+`_oneTrustHiddenSurfaceOptOutAttempted` flag (mirroring `syncOneTrustConsent()`'s
+`_proactiveSynced` pattern) that permanently blocked a second proactive open of a fully-hidden
+surface after the first. **That version was caught and reverted during this pass's own regression
+sweep**: `node tests/validate.js --site=CNBC` failed with the toggle stuck opted-in
+(`ot-group-id-OSSTA_BG expected=false actual=true`) — cnbc.com turns out to hit the exact same
+"nothing visible, only the footer opener exists" branch (confirmed by the harness's own
+`bannerFound` check never seeing a banner there either, same as Marriott), but genuinely needs
+more than one attempt: its first proactive open can lose a race with the page's own hydration, and
+a later scheduled retry is what actually lands the API call. The one-shot flag silently ate that
+necessary retry.
+
+The shipped fix instead **rate-limits** rather than one-shots: a module-level
+`_oneTrustHiddenSurfaceLastOpenedAt` timestamp plus a 4-second
+`ONETRUST_HIDDEN_SURFACE_REOPEN_COOLDOWN_MS` cooldown. When `handleOneTrustPrivacyCenterReject` or
+`handleOneTrustPrivacyCenterAccept` is about to open a surface that has **nothing currently
+visible** (no banner, no preference-center, no visible actionable control — i.e. the only reason
+to act is the always-present footer opener), it's only allowed to do so again once 4 seconds have
+passed since the last such open — still allows cnbc.com-style multi-attempt recovery, just spaces
+the attempts out instead of letting every one of the SPA schedule's ~6 checkpoints (300ms through
+10s) reopen real, on-page UI back-to-back. A **currently visible** banner or preference-center
+surface is completely unaffected by this cooldown and is retried on every scheduled check exactly
+as before. This is a generic, non-host-gated fix (not a Marriott-specific branch): it applies to
+any OneTrust CCPA deployment that relies solely on a persistent footer opener with no banner (the
+same shape now confirmed live for `cnbc.com` and `nbcnews.com` too, alongside `schwab.com`).
+
+**Full regression sweep after switching to the cooldown design** (`node tests/validate.js
+--site="<name>"`, non-VPN/US, each rerun individually): `CNBC`, `CNBC (Accept + CCPA Opt-Out)`,
+`NBC News`, `NBC News (Accept + CCPA Opt-Out)`, `FIFA`, `FIFA (Reject All)`, `Thomson Reuters
+Homepage`, `Thomson Reuters Privacy Statement`, and `KPMG OneTrust Article` all pass with correct
+toggle states and recorded activity — covering `handleOneTrustPrivacyCenterReject`,
+`handleOneTrustPrivacyCenterAccept`, and `handleOneTrustCustom`, the three entry points that touch
+the new cooldown. (`Reuters` and `Forbes` skipped with "no banner detected" in this run, consistent
+with this doc's existing "session-sensitive" notes for those two rather than anything new.)
+
+**Validation status — not yet fully live-confirmed end-to-end on the real reported page.** Live
+testing in this pass was limited to `marriott.com`'s homepage and the OneTrust API in isolation
+(confirmed: SPA detection, no-banner default state, persistent footer opener, and a real
+`UpdateConsent` call landing in ~1s) via the in-app browser, which is not the same engine/profile
+as the automated `tests/validate.js` Playwright harness. Direct navigation to
+`reservation/rateListMenu.mi` without an active search session returns an "Expired Session" page
+(likely session/referrer-gated), and driving Marriott's full destination/date search flow in the
+automation environment used for this investigation did not succeed, so the exact repeated
+open/close symptom was not reproduced live with the real extension loaded, and the fix has not
+been re-verified against a live repro on the actual search-results page.
+
+Two `tests/sites.json` fixtures were added (`Marriott`, `Marriott (Accept + CCPA Opt-Out)`,
+homepage-scoped) to give this code path standing regression coverage, but both currently **SKIP**
+under `node tests/validate.js --site=Marriott`: with `EMC_DEBUG_CONSOLE=1`, the page logs a 403 on
+a resource load before OneTrust's footer opener ever appears, so the harness never gets a banner
+or footer control to interact with at all. This is consistent with edge/bot-mitigation (Marriott
+is a large hospitality site, plausibly Akamai Bot Manager or similar) treating the Playwright
+automation fingerprint differently than the in-app browser session used for the manual
+investigation above — the same class of gap already documented for `cookiecontrol.com` elsewhere
+in this file ("hit an anti-bot challenge... keep in inventory as a regression target but not as a
+clean automation pass"). Not evidence against the fix; just means this fixture can't yet serve as
+automated proof of it.
+
+**Flagged in `private/human-validation-backlog.md` for a manual headed re-test**: run a real hotel
+search through to `reservation/rateListMenu.mi` with the rebuilt extension loaded in a real Chrome
+profile (reject_all, and accept_all+ccpaDoNotSell=true) and confirm (a) the popup no longer
+repeatedly opens/closes, (b) the OneTrust cookie still ends up reflecting the correct category
+state, and (c) reopening "Tracking Preferences" from the footer afterward shows the saved state
+rather than a stale one.
+
+### Follow-up (2026-09-06): the cooldown fix above was not enough — deeper root cause found
+
+**User report on the rebuilt extension** (`v1.4.0-dev.20260906T034234Z`, confirmed to actually
+contain the cooldown fix by grepping `dist/content/cmp-api-handler.js`, ruling out a stale-build
+false alarm): the popup still opened and closed 5 times on `reservation/rateListMenu.mi`, and —
+the important new detail — **the choice didn't stick**: the same 5x cycle repeated again on the
+next page load, meaning consent was never actually being recorded, not just that the UI was
+flickering.
+
+That "doesn't persist" detail pointed at a different, deeper bug than pure open-frequency. Re-read
+of `commitOneTrustPreferenceProfile` (the function `handleOneTrustPrivacyCenterReject`/`Accept`
+call after opening the preference center) found it: after clicking the real "Confirm My
+Choices"/save button, `settleOneTrustAfterAction()` waits up to ~1.5s for OneTrust's own dismissal,
+and if the surface is *still* visible after that, force-hides it via inline `display:none` — gated
+only on `document.cookie.includes('OptanonConsent=')`, i.e. *some* OptanonConsent cookie existing
+at all (true from the very first page load, before any of our own category changes), **not** on
+the cookie's `groups=` actually matching what we just asked for. Only *after* this force-hide does
+`commitOneTrustPreferenceProfile` check `waitForOneTrustConsentGroups(expectedGroups, 2000)` and
+return `false` if it still doesn't match.
+
+Net effect on a slow/busy page like Marriott's live search results: the popup visibly closes
+(because we force-hid it) — looking, to the user, exactly like a successful save — while the
+function is internally still returning `false` because the real group-match check failed. The
+previous cooldown fix only changed *how often* the next attempt could re-open the (now-hidden)
+surface; it did nothing about the surface needing to be *visibly reopened at all* for every one of
+those retries, since each retry has no way to resume a surface it already hid — it has to click the
+footer opener again, showing real, on-page UI each time. That's the actual mechanism behind "closes
+each time, but never actually saves, and starts over on the next page load."
+
+**Fix applied (`content/cmp-api-handler.js`), replacing the cooldown approach entirely:** once
+`handleOneTrustPrivacyCenterReject`/`Accept` has opened a hidden surface and successfully read its
+real category structure via `oneTrustCategoryEntries()` (cached in
+`_oneTrustHiddenSurfaceCategoryEntries`), every later attempt within the same page load retries
+purely through `window.OneTrust.UpdateConsent()` — no DOM click, nothing shown to the user at all
+— via the new `retryOneTrustHiddenSurfaceSilently()`, which mirrors the existing silent
+`syncOneTrustConsent()` pattern already in this file. This caps the number of times a user can ever
+*see* the popup at one per page load (the first discovery attempt), while every subsequent retry
+keeps trying to actually land the correct consent state in the background until it succeeds or the
+page's retry budget (~10s) runs out — directly answering both parts of the user's report: far
+fewer visible opens, and continued attempts to make the choice actually stick rather than giving up
+after one force-hidden "looks closed" attempt.
+
+**Full regression sweep re-run against this deeper fix** (same 9 fixtures as before, `node
+tests/validate.js --site="<name>"`, non-VPN/US): `CNBC`, `CNBC (Accept + CCPA Opt-Out)`, `NBC
+News`, `NBC News (Accept + CCPA Opt-Out)`, `FIFA`, `FIFA (Reject All)`, `Thomson Reuters Homepage`,
+`Thomson Reuters Privacy Statement`, and `KPMG OneTrust Article` all still pass with correct toggle
+states and recorded activity. Also re-ran the full unit suite (`npm run test:unit`, 339/339) and
+`npm run test:static` — both clean.
+
+**Still not live-confirmed on the actual reported page**, for the same reasons as before (session-
+gated direct URL, and the automated harness gets bot-blocked with a 403 on `marriott.com` before
+OneTrust's opener ever renders — confirmed unchanged with `EMC_DEBUG_CONSOLE=1`). This fix is
+based on: (1) a concretely-identified code defect (force-hide before group-verification) that
+directly explains both symptoms in the user's report, (2) a design that mirrors an existing,
+already-proven pattern in this same file rather than a novel mechanism, and (3) a full regression
+sweep confirming no other OneTrust site regressed — but it has not been watched end-to-end on
+Marriott's real search-results page with a real, headed Chrome profile. That remains the
+outstanding ask in `private/human-validation-backlog.md`.
+
+### Third iteration (2026-09-06, same day): actual live repro finally landed on `default.mi`
+
+**User report on the rebuilt extension** (with the silent-retry fix above): reproduced on
+`marriott.com/default.mi` itself (not just the search-results page) — the popup opened twice and
+resolved on first load, but **every reload after that got stuck**: the panel opened and required a
+manual close, and closing it made it reopen again immediately, indefinitely. The user also
+attached a DevTools screenshot of the open Preference Center and its element tree.
+
+That screenshot was the breakthrough: it showed Marriott's real, native
+`<button class="ot-pc-refuse-all-handler">Reject All</button>` sitting right there in the DOM,
+alongside "Confirm My Choices" and "Accept All". Live-testing that exact button directly (open the
+PC via `#ot-sdk-btn`, click `.ot-pc-refuse-all-handler`) showed it correctly writes the cookie
+**and** updates every visible toggle's `checked` state, all within about a second — a single,
+guaranteed-correct native action.
+
+`handleOneTrustPrivacyCenterReject` was deliberately *avoiding* this button whenever real category
+rows exist (`preferPreferenceCenterPersistence`, present since the original July 19, 2026 OneTrust
+refactor — not something introduced by this investigation), in favor of setting each category via
+`UpdateConsent`/DOM toggles individually and then clicking "Confirm My Choices" separately. That
+choice makes sense for `custom` mode and for the `accept_all` + `ccpaDoNotSell` hybrid (neither of
+which a blanket Reject All could satisfy), but for a **plain `reject_all` preference** it has no
+purpose — a native Reject All produces the identical end state — and it has far more places to lose
+a race on a slow page: set toggle → dispatch change/input events → locate the save button → click
+→ wait → verify group match → force-hide if still visible. On `marriott.com`, that dance was
+finishing with the panel force-hidden (from `settleOneTrustAfterAction`'s "some cookie exists"
+fallback) before the group-match check ever passed, so the function kept returning `false` — and
+because the module-level state that would let the *silent* retry (from the previous fix) take over
+is reset on every real page load, a *fresh* reload had no cached category structure yet, forcing a
+brand-new *visible* open every single time, with nothing ever completing it — matching "opens,
+never auto-closes, reopens immediately after I close it, forever."
+
+**Fix applied:** added `canUseDirectRejectAll = prefs?.globalPreference === 'reject_all'` and used
+it to bypass `preferPreferenceCenterPersistence` in both of `handleOneTrustPrivacyCenterReject`'s
+direct-click gates — a plain reject_all now always prefers a site's native Reject All/Refuse All
+button when one is visible, before ever falling through to the granular per-category flow. Custom
+mode is unaffected (never reaches this function) and the accept_all + ccpaDoNotSell hybrid is
+unaffected (`canUseDirectRejectAll` is `false` there, so it still goes through the granular path
+exactly as before).
+
+**Full regression sweep re-run a third time**: all 9 fixtures (`CNBC`, `CNBC (Accept + CCPA
+Opt-Out)`, `NBC News`, `NBC News (Accept + CCPA Opt-Out)`, `FIFA`, `FIFA (Reject All)`, `Thomson
+Reuters Homepage`, `Thomson Reuters Privacy Statement`, `KPMG OneTrust Article`) still pass — none
+of them lost their native-button-driven reject_all behavior or regressed. `npm run test:unit`
+(341/341, two new tests added covering `canUseDirectRejectAll`'s scoping and the silent-retry
+caching from the previous iteration) and `npm run test:static` both clean. Rebuilt `dist/`
+(`v1.4.0-dev.20260906T041330Z`).
+
+**What this does *not* fully solve, on purpose, deferred rather than risked:** with this fix, a
+reload will still very briefly show the popup and auto-close it (fast and reliable now, not stuck)
+rather than never showing anything at all — because nothing in `handleOneTrustPrivacyCenterReject`
+or the proactive `syncOneTrustConsent()` currently checks "is the cookie already correct?" before
+deciding to act. `syncOneTrustConsent()` already exists specifically for the fully-silent, no-UI
+resync case, but it never sets `_handled = true` after succeeding, so it doesn't stop the visible
+open path from *also* running — and `syncOneTrustConsent()` itself has a separate, pre-existing
+nuance (it calls a bulk `RejectAll()` for *any* `ccpaDoNotSell !== false` case, including the
+accept_all hybrid, which isn't quite right either). Fixing that would eliminate the reload flash
+entirely, but it means touching a function shared by every OneTrust site in this codebase, and this
+investigation has already caused two real regressions (`cnbc.com` twice) from under-tested changes
+to shared OneTrust code this same day. Deliberately left alone this pass — flagged in
+`private/human-validation-backlog.md` as a real, understood, but not-yet-safe-to-ship follow-up.
+
+### Fourth iteration (2026-09-06): the direct-Reject-All fix broke kpmg.com and cnbc.com
+
+**User report:** on the rebuilt extension, `kpmg.com` got auto-disabled ("Auto-disabled for
+kpmg.com... turned itself off here after 4 repeated 'success' reports on the same page") and the
+user reported `cnbc.com` hitting the same class of issue. The user's own diagnosis was sharp and
+correct: "it seems your test harness is not properly validating the impacted websites" — neither
+`cnbc.com` nor `kpmg.com` had a `tests/sites.json` fixture exercising `reject_all` through the
+code path this investigation's third iteration had just changed (KPMG's only fixture tests
+`custom`, which never reaches `handleOneTrustPrivacyCenterReject`; CNBC's `reject_all` fixture
+happened to resolve via `dom-handler.js`'s parallel declarative path in the `tests/validate.js`
+Playwright environment, not `cmp-api-handler.js`, so the harness's own race conditions were
+silently masking the very code path this session kept editing). The user's explicit instruction:
+build a test that reliably detects the issue *before* changing code again, confirm it fails, then
+fix, then confirm it passes — for `cnbc.com` and `kpmg.com` specifically, deferring `marriott.com`
+since Akamai already blocks this session's automated tooling there.
+
+**Root cause, confirmed live by driving the real DOM directly on `kpmg.com`** (`home.kpmg`/
+`kpmg.com` is not Akamai-blocked in this session's browser, unlike `marriott.com` and `cnbc.com`):
+clicking `kpmg.com`'s native "Reject All Optional Cookies" button — **both** the top-level banner's
+own `#onetrust-reject-all-handler` and the preference center's own `.ot-pc-refuse-all-handler` —
+correctly writes the rejected `OptanonConsent` cookie, but then **reloads the page** as a
+site-authored side effect of the button's own click handler (confirmed by the JS execution context
+being destroyed mid-script immediately after the click). This is the exact same class of behavior
+already known and handled for `cnbc.com` (`ONETRUST_RELOAD_ON_SAVE_HOSTS` /
+`REJECT_RELOAD_GUARD_HOSTS`, with a dedicated `dispatchPreHandleIfOneTrustFlowStarts()` →
+`persistPendingPreHandleAction()` (localStorage, survives the reload) → `flushPendingPreHandleAction()`
+(recognizes the pending action on the next page load and reports it exactly once, using the
+original `actionToken` so the background's duplicate-check dedupes it) recovery mechanism —
+**but that mechanism only runs inside `commitOneTrustPreferenceProfile`, which the third
+iteration's `canUseDirectRejectAll` shortcut bypasses entirely.** So for `cnbc.com` (already
+guard-listed) the pre-handle signal was simply never dispatched from the new code path, and the
+activity report was lost on every real-world run that happened to hit
+`cmp-api-handler.js`'s native-button click instead of `dom-handler.js`'s path. For `kpmg.com`
+(not guard-listed at all, since this reload behavior had never been observed there before), there
+was no persistence mechanism to lose in the first place — every fresh page load re-attempted the
+whole flow from scratch with no memory of the previous attempt, which is exactly the shape
+`utils/loop-detection.js`'s loop-breaker exists to catch (3 identical site+preference+method+URL
+reports within 12s → auto-disable).
+
+**New deterministic test infrastructure, built and run *before* any fix** (per the user's explicit
+instruction), because the existing options couldn't reliably catch this:
+- `tests/validate.js`'s live-site fixtures can't: `cnbc.com` returns "Access Denied" from
+  `errors.edgesuite.net` (Akamai) against this session's automation, and even when reachable, its
+  own dom-handler.js-vs-cmp-api-handler.js race is non-deterministic run to run.
+- A `page.addScriptTag`-only harness like `tests/e2e-platform-fixtures.js` can't either: it never
+  loads the real extension, so it can't exercise `main.js`'s coordinator, the real
+  `chrome.runtime`/`chrome.storage` messaging, or `background/service-worker.js`'s actual
+  loop-breaker — exactly the parts of the system this bug lives in.
+
+Built `tests/onetrust-reload-loop.js` instead: it loads the **real unpacked extension** (real
+`--load-extension`, real service worker, real loop-detection) via Playwright, but serves **local
+HTML fixtures** (`tests/fixtures/onetrust-reload/{kpmg,cnbc}-onetrust-reload.html`) **under the
+real hostnames** (`https://kpmg.com/us/en.html`, `https://www.cnbc.com/`) via `page.route()`
+interception — so `window.location.hostname` genuinely matches every host-keyed check in
+`cmp-api-handler.js`/`main.js`, while the page content, timing, and the reject-button's
+reload-triggering behavior are fully controlled, live-site-independent, and immune to Akamai.
+Each fixture replicates the real DOM shape confirmed live (banner + preference center, real
+selector classes/ids, real category structure) and reloads on reject-all click exactly like the
+real site. The test then polls `chrome.storage.local` for `unsupportedSites[<site>].autoDisabled`
+(the loop-breaker firing = bug reproduced) and `stats.recentActivity` (a matching entry required =
+proof the reload didn't just look survived, it was actually reported).
+
+**Two real bugs were found and fixed while building this**, not just the target one:
+1. The fixture's own first draft made `window.OneTrust.RejectAll()` (the raw API, used by the
+   silent `syncOneTrustConsent()` resync) trigger the *same* reload as the button click — producing
+   a runaway false-positive loop (182 reloads in one run) that had nothing to do with the real bug.
+   The real OneTrust SDK's API methods don't reload pages when called directly; only the specific
+   button elements have that site-authored onclick side effect. Fixed in the fixture, not the
+   extension — this was purely a test-double mistake, caught by the test's own absurd 182-navigation
+   result rather than silently passing.
+2. The fixture's `#onetrust-consent-sdk` wrapper was a plain static `<div>`, which — with no
+   fixed/absolute-positioned children yet — collapsed to a nonzero block-level box even while both
+   the banner and preference center were `display:none`. `isVisible()` requires both
+   `display !== 'none'` **and** a nonzero bounding rect, and the real site's actual wrapper has
+   zero natural size (confirmed live: `{w: 0, h: 0}` on `marriott.com`'s equivalent wrapper) because
+   its children are taken out of flow. The fixture's nonzero wrapper made
+   `openOneTrustPreferenceCenter`'s `settingsVisible` check wrongly true from page load, which
+   skipped the real "open the preference center" click entirely — so the granular
+   `commitOneTrustPreferenceProfile` path ran instead of the direct-click shortcut this test exists
+   to exercise, silently *not testing the thing it was built to test*. Fixed with explicit
+   `width:0;height:0` on the wrapper and `position:fixed` on its banner/PC children, matching the
+   real site's layout.
+
+Both are good reminders that a fixture is code with its own bugs, and a passing (or wrongly-passing)
+result from one needs the same "does this actually exercise what I think it does" scrutiny as the
+thing under test — confirmed here by explicitly checking browser console output
+(`EMC_DEBUG_CONSOLE=1`) to see *which* code path actually fired, not just trusting the final
+PASS/FAIL.
+
+**Fix applied**, in two parts:
+1. `content/cmp-api-handler.js`: both of `handleOneTrustPrivacyCenterReject`'s direct-Reject-All
+   gates now call `dispatchPreHandleIfOneTrustFlowStarts(expectedOneTrustConsentGroupsForPrefs(prefs), method, prefs?.globalPreference)`
+   *before* clicking (not after — a reload can destroy the page's JS context before any
+   post-click reporting would otherwise run), exactly mirroring what
+   `commitOneTrustPreferenceProfile` already does for its own save click.
+2. `content/main.js`: added `kpmg.com` to `REJECT_RELOAD_GUARD_HOSTS`, the existing, precedented,
+   per-host allowlist that gates whether `persistPendingPreHandleAction()` actually writes anything
+   — mirroring exactly how `cnbc.com`/`www.nbcnews.com`/`thomsonreuters.com` are already handled.
+
+**Validated in this order, exactly as the user asked:**
+1. `node tests/onetrust-reload-loop.js` **before** the fix: both `kpmg.com` and `cnbc.com` FAIL
+   with "the action was never recorded (0 matching entries in stats.recentActivity) — the reload
+   lost the success report" — the harness correctly detects the real bug.
+2. Applied the two-part fix above.
+3. `node tests/onetrust-reload-loop.js` **after** the fix: both PASS — 2 navigations (1 real
+   reload), exactly 1 reject click, exactly 1 recorded activity entry, correct final cookie
+   groups, not auto-disabled.
+4. Full regression sweep re-run a fourth time: all 9 `tests/sites.json` fixtures from the third
+   iteration (`CNBC`, `CNBC (Accept + CCPA Opt-Out)`, `NBC News`, `NBC News (Accept + CCPA
+   Opt-Out)`, `FIFA`, `FIFA (Reject All)`, `Thomson Reuters Homepage`, `Thomson Reuters Privacy
+   Statement`, `KPMG OneTrust Article`) still pass. `npm run test:unit` (341/341) and `npm run
+   test:static` both clean.
+
+Added `npm run test:e2e:onetrust-reload` (`node tests/onetrust-reload-loop.js`) as a standing,
+deterministic regression test for this exact bug class — reload-on-reject-triggering OneTrust
+hosts — independent of live-site availability or bot-mitigation. **Deliberately not chained into
+`test:e2e:platforms`**: that script's own `e2e-platform-fixtures.js` currently has six pre-existing,
+unrelated failures (Globo LGPD, SBT LGPD ×2, Netshoes ×2, SP gov LGPD ×2, Correios ×2,
+Radio-Canada ×2 — all "notice-only" banners in `dom-handler.js`/`rules/cmps.json` reporting
+`accepted_notice` instead of their fixture's expected method) that would `&&`-short-circuit before
+ever reaching this new test. Not investigated or touched this pass — out of scope for this
+session's focus, and flagged in `private/human-validation-backlog.md` instead.
+
+**`marriott.com` still not validated end-to-end**, per the user's own instruction to defer it
+(Akamai blocks this session's automated tooling there, on both `tests/validate.js` and manual
+browser probing — confirmed again this session, "Access Denied" from `errors.edgesuite.net`).
+Marriott's fixes from the first three iterations (cooldown → replaced by silent-retry caching →
+direct-Reject-All for plain `reject_all`) remain live-unconfirmed on the actual reported page,
+though the direct-Reject-All fix itself is the same mechanism now proven correct on `kpmg.com`
+and `cnbc.com`. If Marriott is picked up again, build it a local fixture the same way this
+iteration did for KPMG/CNBC — do not rely on live-site access to `marriott.com` from this
+environment.
+
+### Fifth iteration (2026-09-06, same day): the fourth iteration's fix ALSO failed in production — reverted
+
+**User report, same day, after the fourth iteration was shipped and confirmed passing the new
+`tests/onetrust-reload-loop.js` suite:** a screenshot showing `www.cnbc.com` auto-disabled after
+**9** repeated "success" reports (not the 4 from the third iteration's bug — worse), and
+`kpmg.com` "in an infinite reload loop" that the user called "Unacceptable." The user asked two
+pointed, correct questions: *"Why are we not saving OneTrust results properly anymore?"* and
+*"Is the test harness ensuring we are not in 'auto-disable' mode and thinking it's working?"*
+
+The second question was exactly right. The fourth iteration's `tests/onetrust-reload-loop.js`
+suite passed — both fixtures showed 1 reload, 1 recorded activity entry, no auto-disable — but a
+synthetic fixture with a 150ms reload delay and a single-toggle category structure evidently did
+not faithfully reproduce whatever causes the real post-reload
+`oneTrustConsentGroupsMatch(payload.expectedGroups)` check (in `flushPendingPreHandleAction()`,
+`content/main.js`) to fail on the real sites. The real sites almost certainly have more complex
+category structures, different timing, or both, than the fixture modeled — and unlike the fourth
+iteration's own investigation (which caught and fixed two real bugs *in the fixture itself* before
+declaring victory), this time the fixture's remaining gap from reality wasn't caught before
+shipping. The practical result: on the real sites, `flushPendingPreHandleAction()` was very likely
+failing its `expectedGroups` match and clearing the pending action instead of recovering it, so
+`bootstrap()` fell through to a fresh attempt on every single reload — which still correctly
+applied and re-reported "success" each time (explaining "it did get rid of banners" and the
+correctly-incrementing repeated reports), but never stopped, for `kpmg.com` seemingly without end
+and for `cnbc.com` long enough to reach 9 reports before the loop-breaker's window thresholds
+finally caught up.
+
+**Decision: stop iterating on this mechanism and revert it entirely**, rather than attempt a
+sixth fix. Reasoning:
+- This is the **third real production regression** this investigation has caused on previously
+  stable sites (`cnbc.com` twice, `kpmg.com` once) from the same underlying change
+  (`canUseDirectRejectAll`), each "fix" validated only in an environment that turned out not to
+  match reality (first no test at all, then a synthetic fixture that itself needed two rounds of
+  its own bug-fixing and still wasn't faithful enough).
+- The change was originally made to fix `marriott.com` — which, due to Akamai blocking this
+  session's tooling, was **never actually confirmed to work** even once. The known, demonstrated
+  cost (repeated real breakage on two working sites) has been consistently higher than the
+  unconfirmed benefit.
+- A revert removes the risky *action* (clicking a button proven to reload the page on multiple
+  real sites) rather than adding another layer of compensating machinery on top of a mechanism
+  that has now failed twice to survive contact with real sites. Removing a risky action is a
+  fundamentally more trustworthy class of fix than adding a new recovery path for it, especially
+  under the time pressure of "just caused a live incident, fix it now."
+
+**Fix:** `content/cmp-api-handler.js`'s `canUseDirectRejectAll` is now hardcoded to `false` (both
+call sites and the explanatory comment updated in place, source history preserved via git rather
+than deleting the analysis). Plain `reject_all` now behaves exactly as it did before any of this
+day's changes: it routes through the granular `commitOneTrustPreferenceProfile` flow
+(set-each-category-via-API/DOM → click "Confirm My Choices" → verify), which does not click the
+reload-triggering "Reject All" control at all on either site. The pre-handle dispatch calls added
+to the direct-click gates in the fourth iteration were removed along with it (they only mattered
+for the now-dead code path, and calling `dispatchPreHandleIfOneTrustFlowStarts` unconditionally
+would have introduced a new, previously-absent 15s flow-cooldown side effect for the original,
+long-stable direct-click shortcut used by other hosts — not worth the risk to add back).
+`content/main.js`'s addition of `kpmg.com` to `REJECT_RELOAD_GUARD_HOSTS` was left in place: it's
+accurate (the site does reload on its native Reject All click) and harmless regardless of which
+code path is active.
+
+**Re-validated after the revert:**
+- `node tests/onetrust-reload-loop.js`: both fixtures now show **1 navigation (no reload at all)**
+  and **0 reject clicks** — the granular flow never touches the reload-triggering button in the
+  first place, so there is nothing to survive. 1 recorded activity entry each, correct final
+  cookie groups, not auto-disabled.
+- Full 9-fixture regression sweep (`CNBC`, `CNBC (Accept + CCPA Opt-Out)`, `NBC News`, `NBC News
+  (Accept + CCPA Opt-Out)`, `FIFA`, `FIFA (Reject All)`, `Thomson Reuters Homepage`, `Thomson
+  Reuters Privacy Statement`, `KPMG OneTrust Article`) still passes.
+- `npm run test:unit` (341/341 — two tests updated to assert the bypass is disabled and guard
+  against silently re-enabling it) and `npm run test:static` both clean.
+- Rebuilt `dist/` (`v1.4.0-dev.20260906T133018Z`).
+
+**What this means for `marriott.com`:** its original symptom (the popup opening/closing multiple
+times before eventually succeeding) is expected to return, since the fix that addressed it is
+gone. That is a known, accepted regression back to the pre-2026-09-05 state — a real annoyance,
+but not an infinite loop or a repeated auto-disable of a previously-working site. If someone
+revisits Marriott, the honest options are: (a) find a fix that doesn't route through a reload-
+triggering native button at all, or (b) if a native-button approach is attempted again, it must be
+proven with a *live* test against the real site (or, for Akamai-blocked sites, the most faithful
+possible local fixture, explicitly including realistic category-structure complexity and reload
+timing) before being called validated — a synthetic-fixture PASS is not sufficient evidence on its
+own anymore, having now been wrong twice.
+
+### Sixth iteration (2026-09-06): root cause found — a watcher that outlives every guard
+
+**The circuit breaker was never touched and must not be.** `utils/loop-detection.js` and
+`background/service-worker.js` are unmodified: FAST 3-in-12s, SLOW 5-in-45s, auto-disable intact.
+It is doing its job correctly — it was reporting a real fault. The work below is about stopping the
+extension from *committing* that fault.
+
+**Why iterations 3-5 all missed:** they edited `content/cmp-api-handler.js`. On `www.cnbc.com` the
+tier that acts is `content/dom-handler.js`. Stack traces captured from inside the loop (see below)
+settled it in one run, after three rounds of guessing from code reading alone.
+
+**The loop had two independent causes, both required to stop it.**
+
+*Cause 1 — the post-reload check failed open.* `flushPendingPreHandleAction()` gated recovery on:
+
+```js
+Object.entries(expectedGroups).every(([group, expected]) => groups[group] === Boolean(expected))
+```
+
+An absent group reads back `undefined`, and `undefined === false` is `false` — so a group that
+OneTrust simply doesn't record in the cookie's `groups=` field became a permanent, unfixable
+"mismatch". CCPA `_BG` opt-outs (cnbc.com's `OSSTA_BG`) are exactly that: real, applied, recorded
+elsewhere. On mismatch the code discarded the pending marker and let `bootstrap()` re-run the whole
+flow — click save, site reloads, check fails again, forever. Replaced with a three-way verdict:
+`match` (a group is present and correct → report), `mismatch` (present and *wrong* → genuine
+failure, retry is right), `unverifiable` (absent, or no cookie → no evidence either way → consume
+the marker and stop, reporting nothing rather than claiming a success that can't be evidenced).
+A short poll was added before judging, since on reload-on-save hosts the reload can beat OneTrust's
+own cookie write.
+
+*Cause 2 — and the one that actually sustained it: `scheduleLateDomWatch`'s MutationObserver.* It
+was armed at the top of `bootstrap()`, **before** the pending-action check, and then acted on its
+own on every DOM mutation: `runDOMHandler` → click save → reload → repeat. Every early return added
+in iterations 3-6 was downstream of it and therefore irrelevant — `bootstrap()` correctly stood
+down (confirmed: `dataset.emcPref` was `undefined` on those loads) while the watcher kept clicking.
+Its only guards were manual-suppression and `wasHandledForCurrentPage`, neither of which covers
+"we already tried this and it isn't converging". Fixed by (a) resolving the pending action *before*
+arming any watcher, and (b) giving all three long-lived watchers (`scheduleLateDomWatch`,
+`scheduleShopifyWatch`, `scheduleOsanoWatch`) the same per-URL ceiling as every other path that can
+act.
+
+**Two bounds, not one**, because the loop and the breaker measure different things:
+- `MAX_CONSENT_ATTEMPTS_PER_URL = 4` bounds actual clicking, so any residual loop terminates.
+  It must leave headroom for legitimate convergence: a bound of 2 was tried first and **regressed
+  `CNBC (Accept + CCPA Opt-Out)` and `CNBC`**, cutting off the third pass cnbc.com genuinely needs
+  to flip `OSSTA_BG` — leaving the user opted *in*. Caught by the live fixtures before shipping.
+- `MAX_CONSENT_REPORTS_PER_URL = 2` bounds `ACTION_FIRED` messages, staying strictly under the
+  breaker's 3-in-12s so correct work can't trip it. The breaker keeps protecting against everything
+  else.
+
+Attempts are counted once per page load (`CURRENT_PAGE_LOAD_ID`) at the pre-handle dispatch — the
+only choke point that observes an attempt even when the reload destroys the page before anything
+can be reported. This matters: during the loop **no report ever lands** (measured: 42 navigations,
+45 save clicks, **0 reported actions**), so a report-based counter would have sat at zero.
+
+**One change was tried and reverted:** relaxing the *in-page* `waitForOneTrustConsentGroups` in
+both handlers to the same "absent is not wrong" rule. It regressed `CNBC (Accept + CCPA Opt-Out)` —
+the flow declared success before the opt-out toggle had actually been written. During the flow,
+waiting is free and confirmation is the whole point; only *across a reload* is absence permanent
+and unknowable. Both in-page waiters stay strict, with a comment saying why.
+
+**Validation, in both directions.** New fixture
+`tests/fixtures/onetrust-reload/runaway-onetrust-reload.html` reloads on every save and makes the
+post-reload check permanently unsatisfiable. The two earlier fixtures could not catch this — they
+reload once and settle, which is why they were green while production looped.
+
+| build | navigations | save clicks | result |
+|---|---|---|---|
+| before any fix | 42 | 45 | FAIL — unbounded |
+| root-cause fixes, ceiling raised to 9999 | 2 | 2 | **PASS** — loop stops on its own |
+| shipped (ceiling 4/2) | 2 | 2 | PASS |
+
+The middle row is the important one: with the safety ceiling effectively removed, the loop still
+terminates. The ceiling is defense-in-depth, not the fix.
+
+Full 9-fixture live sweep passes (CNBC variants re-run twice more for stability), `npm run
+test:unit` 343/343, `npm run test:static` clean. Rebuilt `dist/` (`v1.4.0-dev.20260906T150012Z`).
+Also removed the `DOM_HANDLER_ONLY_SITES` containment hack added earlier the same day — with the
+real cause fixed it only cost CNBC a working fallback tier.
+
+**Still unconfirmed on the real hosts:** both are Akamai-protected against this environment's
+automation. The debug instrumentation left in the runaway fixture (stack traces + guard state under
+`EMC_DEBUG_CONSOLE=1`) is what cracked this after three wrong guesses — reach for it before
+theorising if this recurs.
+
+### Seventh iteration (2026-09-06): consent was saved but the choice was never *recorded*
+
+**User report after the loop fix landed:** kpmg.com working; cnbc.com "works fairly well but every
+page view it consumes again", with one subscribe page needing 3-4 rounds. Correctly framed as the
+real issue: *"The extension purpose is to configure it once and save the settings with the
+appropriate CMP, not just dismiss modals."*
+
+**Root cause.** OneTrust decides whether to re-prompt from **`OptanonAlertBoxClosed`** — a
+timestamp it writes when a choice is made. The extension only ever wrote `OptanonConsent` (the
+group states) and never referenced `OptanonAlertBoxClosed` anywhere in the codebase. When our save
+runs through the site's own save button, OneTrust stamps the marker itself and everything is fine —
+which is why most fixtures looked healthy. But where the flow applies consent through OneTrust's
+**API** and then hides the surface (the path taken when no save control matches our selectors),
+group state is written and nothing ever records that a choice happened. Consent is correct; the
+site asks again on every single page view, and the extension re-answers and re-counts each time.
+
+**Fix.** `ensureOneTrustChoiceRecorded()` in both handlers, called only once a save is confirmed:
+stamps `OptanonAlertBoxClosed` (host-scoped plus the registrable-domain scope OneTrust itself uses,
+so it still counts across www/apex). Strictly gated on `OptanonConsent` already existing — writing
+the marker without recorded consent would silence the prompt instead of answering it, which is
+worse than the bug.
+
+**A second bug surfaced while fixing the first: the verification rule.** Getting this right took
+three corrections, each driven by a real failure:
+
+| rule | result |
+|---|---|
+| tolerant from the start | declared success before the opt-out was written — `CNBC (Accept + CCPA Opt-Out)` left the user opted **in** |
+| strict forever | a group OneTrust never records in `groups=` (CCPA `_BG`) read as permanent failure → flow never concluded → never recorded the choice → re-prompt every page |
+| tolerant at the normal 2s deadline | still too eager; cnbc.com needs longer to settle (1 failure in 4) |
+| **strict polling, patient 6s window, then forgive only a `_BG` group whose toggle corroborates it** | 4/4 and 9/9 green |
+
+The final rule: `confirmOneTrustConsentSaved()` polls strictly for 6s, and only then accepts weaker
+evidence — and only for a CCPA `_BG` group, and only if the control itself agrees. An unflipped
+toggle is positive evidence the save has not finished, so it is never forgiven. Ordinary `C000x`
+categories stay strict, since a missing one usually just means "not written yet".
+
+**New fixture `tests/fixtures/onetrust-reload/persistence-onetrust.html`** models OneTrust's real
+re-prompt rule (banner unless `OptanonAlertBoxClosed`) and walks four *different* URLs on one host,
+like real browsing. It deliberately exposes **no** save control, forcing the API path — the shape
+where the bug appears. With the native buttons present the site stamps the marker itself and the bug
+is invisible, which is exactly why every earlier fixture missed it. Proven in both directions:
+
+| build | page views | banner shown | actions recorded |
+|---|---|---|---|
+| without the fix | 4 | **4** | **4** |
+| with the fix | 4 | 1 | 1 |
+
+The "without" row is precisely the reported symptom: re-asked and re-counted on every page view.
+
+**Validation:** 4/4 reload-loop and persistence cases, full 9-fixture live sweep, `CNBC (Accept +
+CCPA Opt-Out)` re-run 4× consecutively (4/4 after the corroboration rule; it was 1-failure-in-4
+before), `npm run test:unit` 345/345, `npm run test:static` clean. Rebuilt `dist/`
+(`v1.4.0-dev.20260906T161648Z`). The circuit breaker remains untouched.
+
+### Eighth iteration (2026-09-06): the extension kept re-applying a choice the site had already saved
+
+**Two user reports, one root cause.**
+
+1. cnbc.com: *"still showing the modal and getting dismissed on every page they have… which means
+   it seems like the choice is not kept across pages."*
+2. kpmg.com: *"although it worked fine at first, when I switch from custom to accept all in the
+   extension, the website keeps reloading forever."*
+
+**This iteration started with measurement instead of code reading**, which is what finally moved it.
+`www.cnbc.com` turned out to be reachable from Playwright after all (Akamai blocks the in-app
+browser, not this harness), so the real site could be driven directly with the real unpacked
+extension. Three page views, reject_all, cookie jar dumped at t=0/4s/12s of each load:
+
+| observation | value |
+|---|---|
+| actions recorded across 3 page views | **3** (`dom:onetrust:ccpa`, then `cmp_api:OneTrust:ccpa` ×2) |
+| `OptanonConsent` at t=0 of every load | `USP:0,OSSTA_BG:0,1:1,4:1,6:1,7:1,OOF:1` — already opted out |
+| `OptanonAlertBoxClosed` at t=0 of every load | present, `.cnbc.com`, expiring in a year |
+| `#onetrust-banner-sdk` | **absent from the DOM entirely** |
+| `#onetrust-pc-sdk` | present, `display:none`, 0×0 |
+
+So the seventh iteration's diagnosis was wrong in an instructive way: the marker *was* being
+recorded and *was* persisting. The site was not asking at all. The extension was **opening the
+hidden preference center itself, on every page load, to re-apply a choice that was already saved** —
+which is what the user saw as a modal flashing open and closed on every page, and what kept
+incrementing the cookie counter for a single decision.
+
+**Root cause.** Nothing in the OneTrust paths asked *"is this already done?"* before acting. Entry
+was gated on the presence of controls (`hasAnyOneTrustPrivacyChoicesEntry()` matches a permanent
+footer "Your Privacy Choices" link) rather than on whether the recorded consent already matched.
+The same gap explains kpmg.com: with a choice already recorded, no surface is ever visible, so the
+only thing that runs is `syncOneTrustConsent()`'s silent API resync — which fired on **every page
+view of every OneTrust site** whenever an `OptanonConsent` cookie existed. On a host that reloads as
+a side effect of any consent write (kpmg.com does, from its own handler), that silent write *is* a
+page reload, and the fresh page resyncs again. It never tripped the loop-breaker because this path
+deliberately reports nothing — which is exactly why the user saw an endlessly reloading page rather
+than an auto-disabled extension.
+
+**Fix.** `oneTrustConsentAlreadySatisfied(prefs)` in both handlers, checked before the OneTrust
+handler runs (`cmp-api-handler.js`), before the DOM CMP loop acts on OneTrust (`dom-handler.js`),
+and before `syncOneTrustConsent()` burns its once-per-page latch. Deliberately narrow, because a
+false positive here means silently ignoring a real consent prompt:
+
+- any **visible** OneTrust surface disqualifies the skip — a visible banner is the site actively
+  asking, and it gets answered whatever the cookie says;
+- requires a complete prefs object (`bootstrapPrefsFromDataset()`'s `globalPreference`-only shape
+  would read absent category flags as `false` and invent an expectation the user never set);
+- every toggle that is present must already hold its desired state — an unflipped control is
+  positive evidence the choice has not been applied;
+- and the expectation itself must be **decisive** (see below).
+
+**The first version of this fix regressed `CNBC (Accept + CCPA Opt-Out)` — caught only by running it
+four times.** Categories are discovered from the DOM, so a preference center that has not hydrated
+yet yields a *partial* expectation. On some loads the incidental numeric groups (`1`, `4`, `6`, `7`)
+matched the cookie on their own, before `ot-group-id-OSSTA_BG` existed, and the flow was skipped
+with the sale opt-out still ON. 1 failure in 3 runs; the baseline was 3/3 green, so a single clean
+run would have shipped it.
+
+`oneTrustExpectationIsDecisive()` fixes that as a question of evidence rather than timing (a timing
+fix would only move the race): at least one *recognised* category (`C000x` or a `_BG` opt-out) must
+be among what was verified — incidental numeric groups never count on their own — and when the user
+wants the sale opt-out, either a `_BG` group is part of the verified set or the recorded cookie
+proves this site has no `_BG` group to get wrong.
+
+**Two new fixtures**, both failing before the fix and passing after:
+
+| fixture | without the fix | with the fix |
+|---|---|---|
+| `already-consented-onetrust.html` (4 page views, hidden surface, consent pre-recorded) | 8 PC opens / 4 saves / **4** reported actions | opens confined to page view 1, 1 save, **1** action |
+| `accept-all-resync-reload.html` (accept_all after a custom run, reload-on-save host) | **164 navigations**, 164 `Accept()` calls | **2 navigations**, 1 `Accept()` call, preference applied |
+
+`already-consented-onetrust.html` tallies opens *per page view* rather than in total: page one
+legitimately opens the hidden center to apply the choice, so "at most one open ever" would be the
+wrong requirement — "never open it again once the choice is recorded" is the real one.
+
+**Validation.** Real `www.cnbc.com` re-measured after the fix: **3 recorded actions → 1**, and
+`OptanonAlertBoxClosed` stops being rewritten on later pages. 6/6 reload-loop suite,
+`CNBC (Accept + CCPA Opt-Out)` 4× consecutively (3 PASS + 1 SKIP "no banner detected", 0 FAIL),
+`npm run test:unit` and `npm run test:static` clean. The circuit breaker remains untouched.
+
+**Known gap, not fixed here:** on live kpmg.com, switching custom → accept_all leaves the recorded
+groups at their custom values (`C0002:0,C0004:0`) — the new preference is silently not applied when
+no surface is visible. Confirmed identical on the pre-fix baseline, so it is pre-existing and not a
+regression from this work. Logged in `private/human-validation-backlog.md`.
+
+### Ninth iteration (2026-09-07): marriott.com — measured at last, and the rule that excluded it
+
+**User report:** "still not recording correctly the choices I've made, showing the banner
+dismissal 4 times and then reappearing 4x again for every new page I visit."
+
+**The thing that unblocked eight iterations of guessing: marriott.com is observable.** Every
+prior iteration was written blind on the belief that Akamai makes the site unreachable. That is
+true of the Playwright harness — and only of the Playwright harness. Confirmed 2026-09-07:
+
+| route | result |
+|---|---|
+| `curl` with a real Chrome UA | 403 |
+| Playwright headless (`chromium` channel) | 403, `title: "Access Denied"`, 208-byte body |
+| Playwright **headed** | HTTP 200 but still the Akamai denial page, same 208-byte body |
+| headed + `ignoreDefaultArgs:['--enable-automation']` + `--disable-blink-features=AutomationControlled` + `navigator.webdriver` shim + retry | still denied |
+| **an ordinary browser session** | **fully reachable** |
+
+Do not re-attempt the anti-detection tricks; they are recorded here so nobody spends the time
+again. Note `www.cnbc.com` is the exact opposite (reachable from Playwright, blocked in the
+in-app browser) — neither result generalizes to the other host.
+
+**What the live site actually is** (OneTrust `202411.2.0`, geolocation `US;NY`):
+
+- **Numeric group ids**: `1` Strictly Necessary (always active), `2` Performance, `3`
+  Functional, `4` Advertising/Sale/Share, `6` Analytics, plus `C0005` Social Media whose
+  `Parent` is `4`. **No `_BG` group anywhere**, despite being a US CCPA deployment — the sale
+  opt-out lives inside ordinary category `4`.
+- **No `#onetrust-banner-sdk` element at all.** `#onetrust-pc-sdk` is `display:none`;
+  `#onetrust-consent-sdk` is `display:block` with a **0x0** rect.
+- `#ot-sdk-btn` ("Tracking Preferences") is an `<a class="ot-sdk-show-settings">`,
+  **permanently visible at ~131x54 on every page**, whatever the consent state.
+- `OneTrust.Accept` **does not exist** on this build; the accept-all method is
+  `OneTrust.AllowAll`.
+- Settled cookie: `groups=1:1,3:0,4:0,6:0`, `interactionCount=1`, `OptanonAlertBoxClosed` set.
+
+**Root cause.** The eighth iteration's "already satisfied" skip could never fire here, because
+`oneTrustExpectationIsDecisive()` required a `C000x` or `_BG` group id and Marriott has neither.
+So on every page the extension re-opened the hidden preference center and re-applied a choice
+already recorded — the reported symptom exactly.
+
+**That id rule was also protecting cnbc.com for the wrong reason, which measurement exposed.**
+It was written from an inference: that during partial hydration cnbc.com's incidental numeric
+groups (`1`, `4`, `6`, `7`) appeared as DOM rows and matched on their own. Direct measurement
+disproved it — cnbc.com's only `[data-optanongroupid]` rows are `OSSTA_BG` and `OOF`; the
+numeric groups exist solely in the cookie. Measuring again with the extension **disabled**, so
+as to see the site's own behaviour, found the real hazard:
+
+| | fresh cnbc.com visit (site default) | settled marriott.com (real choice) |
+|---|---|---|
+| `groups` | `OSSTA_BG:1,...` (opted **in**) | `1:1,3:0,4:0,6:0` |
+| `interactionCount` | **`0`** | **`1`** |
+| `OptanonAlertBoxClosed` | absent | present |
+| banner | visible, 1280x173 | no banner element exists |
+
+A site's **default** cookie is indistinguishable from a saved choice under a plain group
+comparison. That, not group-id shape, is what could make an early check skip a real prompt.
+
+**Fix — two rules, both derived from measurement rather than inference:**
+
+1. `oneTrustInteractionRecorded()` — skip only when OneTrust itself says a decision exists
+   (`interactionCount >= 1`, or `OptanonAlertBoxClosed`, which `ensureOneTrustChoiceRecorded()`
+   only ever writes after a confirmed save). A site default can no longer be mistaken for a
+   choice, on any host, whatever its group ids look like.
+2. `oneTrustEntryCarriesUserPreference()` — at least one verified category must actually encode
+   a user choice. Derived by asking `desiredOneTrustEntryState()` itself: flip the four category
+   preferences and see whether its answer changes. Single source of truth, so the ids and label
+   regexes cannot drift from it; `uncategorized` is deliberately not flipped, so a catch-all
+   fallback correctly reads as carrying no preference. This is what excludes cnbc.com's
+   "Opt-Out Form / Always Active" (`OOF`) row, whose state is fixed regardless of preference.
+
+The narrow sale-opt-out protection is unchanged: when the user wants the opt-out, either a `_BG`
+group was verified or the cookie proves the site has none.
+
+**New fixture `tests/fixtures/onetrust-reload/marriott-onetrust.html`**, built from the live
+measurements above rather than from assumption — numeric ids, no banner element, 0x0 consent
+shell, permanently visible footer opener, `AllowAll` instead of `Accept`:
+
+| | without the fix | with the fix |
+|---|---|---|
+| PC opens across 4 page views | **8**, on page views **1, 2, 3 and 4** | 2, confined to page view 1 |
+| saves | **4** | 1 |
+| reported actions | **4** | 1 |
+
+**Validation.** 7/7 reload-loop suite. Live cnbc.com re-measured end-to-end, since this changed
+the rule that protects it — accept_all + CCPA opt-out ends at `OSSTA_BG:0` with the toggle
+`false` and 1 action; reject_all across 3 pages holds at 1 action with no banner on pages 2-3.
+`CNBC (Accept + CCPA Opt-Out)` 4x (2 PASS + 2 SKIP "no banner detected", 0 FAIL — the live
+end-state measurement above is what actually settles that scenario, since a SKIP is ambiguous).
+348 unit tests and static checks clean.
+
+### Tenth iteration (2026-09-07): the ninth was tested in one mode, and one mode was a no-op
+
+**User report after the ninth iteration shipped:** the repeats reduced but did not stop ("still
+between 2 and 3"), and worse — "if I click on the marriott logo, it shows up again and never
+takes action, making the user select the option manually on the open modal and then showing up
+again and again and again, each of them requiring user action."
+
+Also stated plainly, and correctly, as a standing requirement: **accept_all, reject_all, custom
+and the CCPA combinations are all mandatory.** Verifying one mode and treating the rest as
+optional is how this site stayed broken across nine iterations.
+
+**Testing the matrix found the real defect immediately.** Running all four modes against the
+marriott.com fixture:
+
+| mode | before this iteration |
+|---|---|
+| `reject_all` | PASS |
+| **`accept_all`** | **FAIL — 0 saves, 0 actions, cookie untouched** |
+| `accept_all` + CCPA do-not-sell | PASS |
+| `custom` | PASS |
+
+Plain `accept_all` did *nothing at all* on marriott.com, and had been doing nothing all along.
+Two independent bail-outs lined up: `shouldUseOneTrustPrivacyCenterAccept()` returned `false` for
+any `ccpaDoNotSell === false` preference, and the simple accept branch then returned `false`
+because no actionable surface is visible — which on this host is always true, since **no
+`#onetrust-banner-sdk` element exists**. The hybrid mode passed only because `ccpaDoNotSell`
+being `true` sent it down a different path. One mode's PASS was hiding another mode's total
+failure.
+
+**Fixes:**
+
+1. **`accept_all` with nothing on screen now uses the preference center.** The "just click the
+   banner" early-out only makes sense when there is a banner to click, so it is now conditional
+   on an actionable surface actually being visible. Previously this combination silently did
+   nothing on any OneTrust site that never shows a banner.
+2. **`OneTrust.AllowAll` fallback.** marriott.com's build (`202411.2.0`) exposes `AllowAll` and
+   has **no `Accept` at all**, so every `Accept`-only call there was a silent no-op. Additive —
+   sites that have `Accept` keep using it.
+3. **Never leave a preference center we opened ourselves on screen.** This is the mechanism
+   behind "never takes action, making the user select the option manually". Every failure path
+   below `openOneTrustPreferenceCenter()` — the panel never becoming actionable, a failed commit
+   — used to `return false` with the panel still open, handing the user manual work the
+   extension exists to remove. `abandonOneTrustSurfaceWeOpened()` now closes it, and only ever
+   closes a surface *this run opened*: a real banner the site put up on its own must stay
+   visible, because the user still needs to see it.
+
+**The fixture was also unfaithful in the way that mattered.** It modelled page loads only, while
+the reported trigger is the site logo — and marriott.com is a Next.js SPA, so that is a
+`pushState` route change with **no document load at all**, bypassing every document-scoped guard
+while the app re-renders OneTrust's surface. The fixture now performs that route change, and
+every mode asserts three things after it: the preference was actually applied, nothing was
+re-opened, and **nothing was left open**.
+
+| marriott.com fixture, all four modes | result |
+|---|---|
+| groups written | correct for each mode (`accept_all` → `1:1,3:1,4:1,6:1`; hybrid → `4:0`; custom → `3:1,4:0,6:0`) |
+| preference center opens | confined to page view 1 |
+| saves / recorded actions | 1 / 1 per mode |
+| left open after the SPA route change | never |
+
+**Validation.** 10/10 reload-loop suite (7 prior cases plus the four-mode matrix). Live OneTrust
+regression sweep, weighted toward the accept path since that gate changed for every OneTrust
+site — `RBC Royal Bank` accept **and** reject, `Hydro-Quebec` accept and reject, `FIFA` ×2,
+`KPMG`, `Thomson Reuters` ×2. 351 unit tests and static checks clean.
+
+**Standing lesson, recorded because it has now cost ten iterations:** a fixture that exercises
+one preference mode, or only document loads on a client-side-routed site, will keep reporting
+PASS while the site stays broken. Run the whole matrix, and model the navigation the user
+actually described.
+
+### Eleventh iteration (2026-09-07): stop writing fixtures, run the real SDK
+
+**User report after the tenth iteration:** "a lot of explanation, a lot of BS. Still didn't
+work… On click of the logo, this is what I get - opened. Going to other pages continues to
+dismiss modals multiple times." Followed by the instruction that actually solved it:
+
+> Try something different - download the code from Marriott homepage and try to run it as a
+> local version so you can see exactly what's going on and test e2e without getting blocked by
+> Akamai. Keep it simple and try to reproduce the issue first. Pay attention to the scripts
+> loaded and what they do.
+
+**The unlock.** Akamai protects marriott.com's own HTML. It does **not** protect
+`cdn.cookielaw.org`. So the real OneTrust SDK (`otSDKStub.js` + `otBannerSdk.js` `202411.2.0`)
+and Marriott's real published domain config can simply be downloaded and served under the real
+hostname, with only Marriott's HTML replaced by a minimal page carrying the same OneTrust
+bootstrap markup. That is `tests/marriott-onetrust-modes.js` and
+`tests/fixtures/marriott-live/`.
+
+**The bug was invisible to every hand-written fixture, by construction.** Running the real SDK
+across all four modes exposed it in one run:
+
+| mode | wanted | bulk call actually wrote |
+|---|---|---|
+| `reject_all` | `3:0,4:0,6:0` | `3:0,4:0,6:0` ✅ |
+| `accept_all` | `3:1,4:1,6:1` | `3:1,4:1,6:1` ✅ |
+| **`accept_all` + CCPA opt-out** | `3:1,4:0,6:1` | **`3:0,4:0,6:0`** ❌ |
+| **`custom`** | `3:1,4:0,6:0` | **nothing at all** ❌ |
+
+`syncOneTrustConsent()` applied consent with a bulk `RejectAll()` / `Accept()`. A bulk call can
+express exactly two states — everything off, everything on. For any preference in between it
+wrote a state the user never chose, and because the next page load compares the recorded groups
+against what was actually wanted, it saw a mismatch and applied again. `interactionCount`
+climbed 1 → 2 → 3 across three page views and would never have stopped. **That** is "continues
+to dismiss modals multiple times": the mismatch also kept `oneTrustConsentAlreadySatisfied()`
+permanently false, so the DOM path kept re-opening the preference center too. The two uniform
+modes converged and looked fine, which is why nine iterations of single-mode fixture testing
+reported PASS.
+
+A stub cannot reproduce this: implement `UpdateConsent` as a plain setter and a bulk call looks
+equivalent. Only the real SDK's own persistence makes the difference visible.
+
+**Fixes:**
+
+1. **`applyOneTrustExpectedGroupsViaApi()`** — apply the user's actual per-category profile
+   through `OneTrust.UpdateConsent('Category', '<id>:<0|1>')`, per group. Tried first, always.
+2. **`oneTrustUniformBulkState()`** — the bulk call survives only as a fallback, and only when
+   it says *exactly* the same thing (all-off or all-on). When the category controls are not
+   readable yet and the preference is mixed, the resync now waits instead of burning its one
+   attempt on a wrong write — which is what recorded `accept_all + CCPA opt-out` as all-off.
+3. **`custom` is no longer skipped** by the resync. It was returning early, so on a site that
+   never shows a banner a custom profile was never applied at all.
+4. **`startOneTrustResyncWatch()`** — the fixed 120/400/1200/2500ms ladder could expire before
+   OneTrust rendered its controls; `custom` then applied on page 1 in some runs and page 2 in
+   others, purely on timing. A bounded 12s poll removes the race.
+5. **The resync now reports** (`cmp_api:OneTrust:resync`). It was applying real consent and
+   telling nobody, so the counter never moved on sites handled this way. It re-checks
+   visibility first — reporting success with a prompt still on screen would conflate "consent
+   recorded" with "the user can see the page" — and deliberately does **not** mark the page
+   handled, because on a reload-on-save host the pre-handle/flush mechanism owns that.
+6. **Session-scoped profile marker** (`oneTrustResyncProfileKey()`) — a group the site never
+   records in `groups=` keeps the "already satisfied" check permanently false, so a
+   page-scoped latch alone let the resync re-apply and re-count on every navigation. Now once
+   per host per profile; changing the preference applies again.
+
+**Result — all four modes, real SDK, three page loads plus a same-document route change:**
+
+| mode | recorded groups | later pages | modal opened | actions |
+|---|---|---|---|---|
+| `reject_all` | `1:1,3:0,4:0,6:0` | unchanged | none | 1 |
+| `accept_all` | `1:1,3:1,4:1,6:1` | unchanged | none | 1 |
+| `accept_all` + CCPA | `1:1,3:1,4:0,6:1` | unchanged | none | 1 |
+| `custom` | `1:1,3:1,4:0,6:0` | unchanged | none | 1 |
+
+Zero preference centers opened, on any mode — the extension now applies consent silently
+through the API and the user never sees a modal at all.
+
+**Validation.** `npm run test:e2e:marriott` 4/4; `npm run test:e2e:onetrust-reload` 10/10; live
+OneTrust sweep 11 PASS / 4 SKIP / **0 FAIL** (FIFA ×2, KPMG, Thomson Reuters ×2, RBC ×2,
+Hydro-Québec ×2, CNBC ×2, NBC News, MLB, Reuters, Investopedia); 356 unit tests; static checks.
+
+**Standing lesson.** Ten iterations were spent on fixtures that passed while the site stayed
+broken. When a site cannot be driven directly, check whether its *CMP vendor's* assets can be —
+they usually can, and serving the real SDK under the real hostname is both simpler and
+enormously more faithful than reimplementing its behaviour.
+
+### Popup Settings panel double scrollbar (2026-09-06)
+
+Reported with a screenshot showing two scrollbars in the Settings panel once enough site exceptions
+accumulated. Chrome sizes an extension action popup's window from `<body>`'s **normal-flow** content
+height; `.settings-view` is `position:fixed; inset:0`, so it contributes nothing to that
+measurement but *is* sized to whatever height Chrome lands on. A long recent-activity list in
+`#main-view` could push that measured height past Chrome's own popup maximum (native outer
+scrollbar) while `.settings-view`'s own long content needed its own inner scrollbar within the same
+capped height — two real scrollbars at once.
+
+A first attempt (hiding `#main-view` with `display:none` while settings is open) made it **worse**:
+that removed the only normal-flow content establishing the popup's size, collapsing the whole popup
+to a sliver. Reverted immediately. Correct fix in `popup/popup.css`: cap `#main-view` itself
+(`max-height: 560px; overflow-y: auto`) so it owns its overflow instead of leaning on the popup's
+native scrollbar, keeping the popup's rendered size stable regardless of content length.
+
+Verification note for anyone touching this again: a real action popup's auto-sizing cannot be
+reproduced in a plain tab or a flat HTML file, and Playwright has no API to open one. The closest
+faithful stand-in is an **iframe sized to the popup's exact dimensions** (340×600), since
+`position:fixed` sizes against an iframe's own top-level viewport the same way. Reproduced with the
+same site list from the user's screenshot: two scrollbars before, one after.

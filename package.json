@@ -1,10 +1,13 @@
 {
   "name": "eat-my-cookies",
-  "version": "1.3.4",
+  "version": "1.4.0",
   "private": true,
   "description": "Dev tooling for the Eat My Cookies Chrome extension",
   "author": "Eat My Cookies",
   "homepage": "https://eatmycookies.net",
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:zip": "node scripts/build.mjs --zip",
@@ -29,6 +32,7 @@
     "test:e2e": "node tests/validate.js",
     "test:e2e:platforms": "node tests/e2e-platform-fixtures.js && node tests/usercentrics-shadow-extension.js",
     "test:e2e:usercentrics": "node tests/usercentrics-shadow-extension.js",
+    "test:e2e:onetrust-reload": "node tests/onetrust-reload-loop.js",
     "test:e2e:disney": "node tests/disney-ccpa.js",
     "test:e2e:disney-homepage": "node tests/disney-family-homepage-ccpa.js",
     "test:e2e:headed": "node tests/validate.js --headed",
@@ -38,7 +42,8 @@
     "test:all": "npm run test:unit && npm run test:static && npm run test:e2e",
     "test:vpn-setup": "node tests/vpn-connect.js",
     "test:detect-cmp": "node tests/detect-cmp.js",
-    "test:e2e:vpn": "node tests/validate.js --vpn"
+    "test:e2e:vpn": "node tests/validate.js --vpn",
+    "test:e2e:marriott": "node tests/marriott-onetrust-modes.js"
   },
   "devDependencies": {
     "jsdom": "^29.1.0",

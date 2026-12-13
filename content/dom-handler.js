@@ -766,13 +766,30 @@ function isSPA() {
   return false;
 }
 
+// Every CMP branch below clicks its way through banners/preference centers, which
+// steals focus onto whatever button was clicked last (confirmed live on
+// peterborough.gov.uk/cookies: focus was left on the Cookie Control settings
+// opener after the flow finished). Capture/restore focus around the whole
+// dispatch rather than per-click, since focus only needs to end up back where it
+// started once the flow is actually done — not after every intermediate click.
 async function tryCMPs(cmps, prefs) {
+  const previouslyFocused = captureFocusedElement();
+  try {
+    return await tryCMPsCore(cmps, prefs);
+  } finally {
+    restoreFocusedElement(previouslyFocused);
+  }
+}
+
+async function tryCMPsCore(cmps, prefs) {
   const host = location.hostname;
 
   for (const cmp of cmps) {
     if (cmp.id === 'sourcepoint') continue;
     if (!detectCMP(cmp)) continue;
     if (isCMPBlockedOnHost(cmp.id, host, prefs.globalPreference)) continue;
+    // Already answered, and the site isn't asking — don't re-open anything.
+    if (cmp.id === 'onetrust' && oneTrustConsentAlreadySatisfied(prefs)) continue;
     if (cmp.id === 'onetrust' && prefs.globalPreference === 'accept_all' && shouldUseOneTrustPrivacyCenterAccept(prefs, host)) {
       if (await executeOneTrustPrivacyCenterAccept(cmp, prefs, host)) {
         return { method: `dom:${cmp.id}`, cmpName: cmp.name };
@@ -911,6 +928,13 @@ async function tryCMPs(cmps, prefs) {
       }
       continue;
     }
+    if (cmp.id === 'portalcookiebanner') {
+      const portalCookieBannerResult = await executePortalCookieBannerFlow(cmp, prefs);
+      if (portalCookieBannerResult) {
+        return { method: portalCookieBannerResult, cmpName: cmp.name };
+      }
+      continue;
+    }
     if (cmp.id === 'cookiehub') {
       const cookieHubResult = await executeCookieHubFlow(cmp, prefs);
       if (cookieHubResult) {
@@ -968,6 +992,13 @@ async function tryCMPs(cmps, prefs) {
       }
       continue;
     }
+    if (cmp.id === 'trustarc') {
+      const trustArcResult = await executeTrustArcFlow(cmp, prefs);
+      if (trustArcResult) {
+        return { method: trustArcResult, cmpName: cmp.name };
+      }
+      continue;
+    }
 
     const method = prefs.globalPreference === 'accept_all' ? 'accept_all' : 'reject_all';
     const actions = cmp.actions?.[method];
@@ -986,9 +1017,20 @@ function shouldUseOneTrustPrivacyCenterOptOut(prefs) {
     isOneTrustPrivacyChoicesCcpaFlow();
 }
 
+// A full accept normally just clicks whatever is on screen — but on marriott.com nothing
+// ever IS on screen (no #onetrust-banner-sdk element exists at all; the only consent
+// affordance is a permanent footer opener). The early-out below therefore used to leave
+// plain accept_all doing literally nothing on that host: this returned false, and the
+// simple accept branch then bailed on "no visible actionable surface" too. Measured with
+// the full preference matrix on 2026-09-07: 0 saves, 0 actions, cookie untouched.
+//
+// So the early-out now applies only when there is genuinely something to click. With
+// nothing visible, the preference center is the only way to apply the choice at all.
 function shouldUseOneTrustPrivacyCenterAccept(prefs, host = location.hostname) {
   if (ONETRUST_PRIVACY_CENTER_ACCEPT_HOSTS.has(host)) return true;
-  if (prefs?.ccpaDoNotSell === false) return false;
+  if (prefs?.ccpaDoNotSell === false && hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) {
+    return false;
+  }
   return hasVisibleOneTrustPrivacyChoicesEntry() || oneTrustCategoryToggles().length > 0;
 }
 
@@ -1142,7 +1184,7 @@ async function completeOneTrustPreferenceCenterAction(cmp, prefs, host, method, 
     ])) hideVisibleOneTrustSurfaces();
     schedulePreservedOneTrustStateSync(host, expectedGroups);
     scheduleOneTrustPostSaveSettle(host, scrollPosition, expectedGroups);
-    if (Object.keys(expectedGroups).length && !(await waitForOneTrustConsentGroups(expectedGroups, 2000))) {
+    if (Object.keys(expectedGroups).length && !(await confirmOneTrustConsentSaved(expectedGroups))) {
       return false;
     }
     return waitForOneTrustDismissalAfterSettle(cmp, actions, host);
@@ -1158,7 +1200,7 @@ async function completeOneTrustPreferenceCenterAction(cmp, prefs, host, method, 
   ])) hideVisibleOneTrustSurfaces();
   schedulePreservedOneTrustStateSync(host, expectedGroups);
   scheduleOneTrustPostSaveSettle(host, scrollPosition, expectedGroups);
-  if (Object.keys(expectedGroups).length && !(await waitForOneTrustConsentGroups(expectedGroups, 2000))) {
+  if (Object.keys(expectedGroups).length && !(await confirmOneTrustConsentSaved(expectedGroups))) {
     return false;
   }
   return waitForOneTrustDismissalAfterSettle(cmp, actions, host);
@@ -2063,6 +2105,116 @@ async function executeCookieYesFlow(cmp, prefs) {
   return prefs.globalPreference === 'custom' ? 'dom:cookieyes:custom' : `dom:cookieyes:${prefs.globalPreference}`;
 }
 
+// Live-verified 2026-08-11 on lush.com/de/en. Real light-DOM buttons with
+// stable data-test hooks (no shadow DOM, no obfuscated-classname dependency)
+// — #portal-cookie-banner is the banner container, [data-test="cookie__set"]
+// opens a preferences modal (dynamic id="portal-N", not queryable reliably)
+// with per-category checkboxes. The modal's own Save button carries no
+// data-test attribute, so it's matched by text instead, excluding any button
+// that still has a data-test attribute (that would be the banner's own
+// accept/reject/set-preferences openers, still present in the DOM behind the
+// modal overlay).
+const PORTAL_COOKIE_BANNER_ACTIONABLE_SURFACE_SELECTORS = [
+  '#portal-cookie-banner',
+  '[data-test="cookie__accept"]',
+  '[data-test="cookie__reject"]',
+  '[data-test="cookie__set"]',
+];
+
+function portalCookieBannerDismissSelectors() {
+  return [
+    '#portal-cookie-banner',
+    '[data-test="cookie__accept"]',
+    '[data-test="cookie__reject"]',
+    '[data-test="cookie__set"]',
+  ];
+}
+
+// Category checkbox ids/labels ("statistical", "chat") observed on lush.com
+// are this deployer's own configuration, not a stable vendor-wide taxonomy —
+// unlike Fides' notice_key, there is no SDK-level enum to read here at all.
+// Classified by keyword against the checkbox's own label text, the same
+// approach already used for CookieHub/Fides elsewhere in this file, so this
+// generalizes to other sites reusing the same banner component with
+// differently-named categories rather than hardcoding lush.com's exact ids.
+function classifyPortalCookieBannerCheckboxLabel(text) {
+  const t = (text || '').toLowerCase();
+  if (/necessary|essential|required/.test(t)) return 'essential';
+  if (/analytic|statistic|performance/.test(t)) return 'analytics';
+  if (/market|advertis|targeting/.test(t)) return 'advertising';
+  if (/functional|preference|chat|personalisation|personalization/.test(t)) return 'functional';
+  return 'uncategorized';
+}
+
+function desiredPortalCookieBannerValue(bucket, prefs) {
+  switch (bucket) {
+    case 'advertising': return wantsAdvertisingCategoryConsent(prefs);
+    case 'analytics': return Boolean(prefs.analytics);
+    case 'functional': return Boolean(prefs.functional) || prefs.uncategorized === 'accept';
+    default: return prefs.uncategorized === 'accept';
+  }
+}
+
+function clickPortalCookieBannerSaveButton() {
+  const candidates = Array.from(document.querySelectorAll('button')).filter((b) => {
+    if (!isVisible(b)) return false;
+    if (b.hasAttribute('data-test')) return false;
+    return /set preferences|save preferences|^save$|confirm/i.test((b.textContent || '').trim());
+  });
+  const target = candidates[candidates.length - 1] || candidates[0];
+  if (!target) return false;
+  return dispatchSyntheticClick(target) || dispatchNativeClick(target);
+}
+
+async function executePortalCookieBannerFlow(cmp, prefs) {
+  if (!hasVisibleSelector(PORTAL_COOKIE_BANNER_ACTIONABLE_SURFACE_SELECTORS)) {
+    return false;
+  }
+
+  if (prefs.globalPreference === 'accept_all' &&
+      (clickFirstVisibleNative(['[data-test="cookie__accept"]']) || clickFirstVisible(['[data-test="cookie__accept"]']))) {
+    if (await waitForDismissal(cmp, selectorActions(portalCookieBannerDismissSelectors()), 5000)) {
+      return 'dom:portalcookiebanner:accept_all';
+    }
+  }
+
+  if (prefs.globalPreference === 'reject_all' &&
+      (clickFirstVisibleNative(['[data-test="cookie__reject"]']) || clickFirstVisible(['[data-test="cookie__reject"]']))) {
+    if (await waitForDismissal(cmp, selectorActions(portalCookieBannerDismissSelectors()), 5000)) {
+      return 'dom:portalcookiebanner:reject_all';
+    }
+  }
+
+  const flowPrefs = normalizeImportedFlowPrefs(prefs);
+  const opened = clickFirstVisibleNative(['[data-test="cookie__set"]']) ||
+    clickFirstVisible(['[data-test="cookie__set"]']);
+  if (!opened) return false;
+  if (!(await waitForAnyVisible(['input[type="checkbox"]:not(#necessary)'], 4000))) return false;
+  await delay(200);
+
+  const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'))
+    .filter((el) => isVisible(el) && !el.disabled && el.id !== 'necessary');
+  if (!checkboxes.length) return false;
+
+  let appliedCount = 0;
+  for (const checkbox of checkboxes) {
+    const labelText = checkbox.closest('label')?.textContent || checkbox.parentElement?.textContent || '';
+    const bucket = classifyPortalCookieBannerCheckboxLabel(labelText);
+    if (bucket === 'essential') continue;
+    const desired = desiredPortalCookieBannerValue(bucket, flowPrefs);
+    const applied = await setCheckboxState(checkbox, desired);
+    if (applied === false) return false;
+    if (applied === true) appliedCount++;
+  }
+  if (appliedCount === 0) return false;
+
+  await delay(250);
+  if (!clickPortalCookieBannerSaveButton()) return false;
+  if (!(await waitForDismissal(cmp, selectorActions(portalCookieBannerDismissSelectors()), 5000))) return false;
+
+  return prefs.globalPreference === 'custom' ? 'dom:portalcookiebanner:custom' : `dom:portalcookiebanner:${prefs.globalPreference}`;
+}
+
 // Live-verified 2026-08-09 on monday.com (real customer site, US/CCPA region —
 // see docs/cmp-impact-map.md). The first-layer banner there has no direct
 // Deny All, only Accept All + a Cookie settings opener, so reject/custom go
@@ -2617,13 +2769,31 @@ async function executeTruendoApiFlow(prefs) {
   return 'dom:truendo:custom';
 }
 
+function clickioLooksLikePaidAction(el) {
+  const text = el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  return /\bsubscri(?:be|ption|ing)\b|\bpay\b|\bpaid\b|€\s?\d|\$\s?\d|£\s?\d|\bper\s+month\b|\/\s*(?:mo|month)\b|\bpremium\b/i.test(text);
+}
+
+function clickioOpenPreferencesButton() {
+  // `data-role="b_options"` is Clickio's own stable identifier for the real "manage
+  // options" control, regardless of locale. Fall back to the outline-button class only
+  // for older deployments without data-role, and even then skip anything that reads like
+  // a paid decline (some Clickio banners render "Reject for €0.99/mo" with the same
+  // outline class as the real settings opener — see diariomotor.com).
+  const byRole = firstVisibleElement(['[data-role="b_options"]']);
+  if (byRole) return byRole;
+  const candidates = Array.from(document.querySelectorAll('.cl-consent__btn--outline')).filter(isVisible);
+  return candidates.find((el) => !clickioLooksLikePaidAction(el)) ?? null;
+}
+
 async function executeClickioFlow(cmp, prefs) {
   if (!hasVisibleSelector(CLICKIO_ACTIONABLE_SURFACE_SELECTORS)) {
     return false;
   }
 
   if (prefs.globalPreference === 'accept_all' &&
-      clickFirstVisible(['.cl-consent__btn:not(.cl-consent__btn--outline)', '.cl-consent__btn--primary'])) {
+      (clickFirstVisible(['[data-role="b_agree"]']) ||
+       clickFirstVisible(['.cl-consent__btn:not(.cl-consent__btn--outline)', '.cl-consent__btn--primary']))) {
     if (await waitForDismissal(cmp, selectorActions(clickioDismissSelectors()), 5000)) {
       return 'dom:clickio:accept_all';
     }
@@ -2631,7 +2801,10 @@ async function executeClickioFlow(cmp, prefs) {
 
   const flowPrefs = normalizeImportedFlowPrefs(prefs);
   const preferencesVisible = hasVisibleSelector(CLICKIO_PREFERENCE_SELECTORS);
-  const opened = preferencesVisible || clickFirstVisible(['.cl-consent__btn--outline']);
+  const opened = preferencesVisible || (() => {
+    const btn = clickioOpenPreferencesButton();
+    return btn ? (dispatchNativeClick(btn) || dispatchSyntheticClick(btn)) : false;
+  })();
   if (!opened) return false;
   if (!(await waitForAnyVisible(CLICKIO_PREFERENCE_SELECTORS, 4000))) return false;
 
@@ -2660,16 +2833,26 @@ async function executeClickioFlow(cmp, prefs) {
     Boolean(flowPrefs.analytics),
   );
 
-  if (prefs.globalPreference !== 'accept_all') {
-    await applyClickioAllOffAcrossTabs();
-  }
+  // Some Clickio deployments (confirmed live on diariomotor.com, es-ES) don't expose the
+  // per-purpose heading markup the checks above rely on at all, in any language — only a
+  // blunt per-tab "disable all" control. When that's the only lever available, its own
+  // success must count, or reject/custom can never complete on those sites even though a
+  // real free opt-out exists. Applying "all off" after any partial per-category selection
+  // is intentional here (mirrors the existing honest-full-reject behavior for CMPs where
+  // granular application can't be reliably verified, e.g. spiegel.de / Fides TCF).
+  const allOffApplied = prefs.globalPreference !== 'accept_all' ? await applyClickioAllOffAcrossTabs() : false;
 
   const appliedResults = [appliedStorage, appliedAdvertising, appliedContent, appliedAnalytics];
   const appliedCount = appliedResults.filter((value) => value !== null).length;
-  if (appliedCount === 0 || appliedResults.includes(false)) return false;
+  const categoriesApplied = appliedCount > 0 && !appliedResults.includes(false);
+  if (!categoriesApplied && !allOffApplied) return false;
 
   await delay(250);
-  const saveClicked = clickFirstVisible(['.cl-consent__btn.cl-consent__btn--outline.cl-consent-node-a']) ||
+  // `data-role="b_save"` ("Save selected") must not be confused with `b_save_all`
+  // ("Accept all") — both can share the `.cl-consent__btn--outline` class, and clicking
+  // the wrong one would silently accept everything on a reject/custom request.
+  const saveClicked = clickFirstVisible(['[data-role="b_save"]']) ||
+    clickFirstVisible(['.cl-consent__btn.cl-consent__btn--outline.cl-consent-node-a']) ||
     clickButtonByTextWithin(document, /(?:save settings|agree to selected|accept selected|salva impostazioni)/i);
   if (!saveClicked) return false;
   if (!(await waitForDismissal(cmp, selectorActions(clickioDismissSelectors()), 5000))) return false;
@@ -2798,8 +2981,10 @@ async function executeAdoptBannerFlow(cmp, prefs) {
   if (!clickVisibleButtonWithText(['#cookie-banner'], [
     /do not sell/i,
     /opt out/i,
-    /não vender/i,
-    /nao vender/i,
+    // Real AdOpt button text on exame.com (2026-08-15): "Não venda" — imperative
+    // "venda" ("sell"), not the infinitive "vender" the old patterns expected.
+    // Match both word forms plus the accent-free variant.
+    /n[ãa]o vend[ae]r?/i,
   ])) {
     return false;
   }
@@ -3248,11 +3433,50 @@ async function ensureOneTrustPreferenceCenterVisible(selectors, timeoutMs = 4000
   return waitForAnyVisible(selectors, Math.max(1800, Math.floor(timeoutMs / 2)));
 }
 
+
+// OneTrust decides whether to re-prompt from `OptanonAlertBoxClosed` — a timestamp it
+// writes when a choice is made — NOT from the group states in `OptanonConsent`. The
+// extension only ever wrote the latter, so on sites where our save path didn't leave
+// OneTrust to set the former itself (API-driven saves, or a surface we hid before its
+// own handler finished), consent WAS correctly recorded and the banner still came back
+// on every single page view. Reported live on cnbc.com: "every page view it consumes
+// again". Dismissing a banner repeatedly is not the job; saving the choice so the site
+// stops asking is.
+//
+// Strictly gated on `OptanonConsent` already existing, i.e. on consent having actually
+// been written. Writing this marker without that would suppress the banner while
+// recording nothing — silencing the prompt instead of answering it, which is worse than
+// the bug it fixes.
+function ensureOneTrustChoiceRecorded() {
+  try {
+    const cookies = document.cookie || '';
+    if (!cookies.includes('OptanonConsent=')) return false;
+    if (/(?:^|;\s*)OptanonAlertBoxClosed=/.test(cookies)) return true;
+
+    const stamp = new Date().toISOString();
+    const base = `OptanonAlertBoxClosed=${stamp}; path=/; max-age=31536000; SameSite=Lax`;
+    document.cookie = base;
+    // Also try the registrable-domain scope OneTrust itself uses, so the choice still
+    // counts when the user moves between www and apex hosts. An invalid domain (e.g. a
+    // public suffix) is rejected by the browser as a silent no-op, and the host-only
+    // cookie above still applies.
+    const labels = location.hostname.split('.');
+    if (labels.length >= 2) {
+      const parent = labels.slice(-2).join('.');
+      try { document.cookie = `${base}; domain=.${parent}`; } catch (_) {}
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function waitForOneTrustDismissalAfterSettle(cmp, actions, host, timeoutMs = 4000) {
   if (!(await waitForDismissal(cmp, actions, timeoutMs))) {
     await settleOneTrustAfterAction(host);
-    return waitForDismissal(cmp, actions, 1500);
+    if (!(await waitForDismissal(cmp, actions, 1500))) return false;
   }
+  ensureOneTrustChoiceRecorded();
   return true;
 }
 
@@ -3377,6 +3601,122 @@ function expectedOneTrustConsentGroupsForPrefs(prefs) {
     expectedGroups[entry.id] = nextState;
   }
   return expectedGroups;
+}
+
+// Is what we managed to read from the DOM actually enough to conclude "already handled"?
+//
+// Categories are discovered from the DOM, so a preference center that has not hydrated yet
+// yields a PARTIAL expectation, and a partial expectation can match the cookie while the
+// thing the user actually asked for is still unapplied. Measured on cnbc.com: under
+// accept_all + CCPA opt-out, the incidental numeric groups (1, 4, 6, 7) matched on some
+// loads before ot-group-id-OSSTA_BG existed, which skipped the flow and left the sale
+// opt-out ON — an intermittent regression of `CNBC (Accept + CCPA Opt-Out)` (1 in 3 runs)
+// that a single clean run would have hidden.
+//
+// Two requirements, both about evidence rather than timing (a timing fix would just move
+// the race):
+//   1. At least one recognised category (C000x or a "_BG" opt-out). Incidental numeric or
+//      uncategorized groups are never sufficient on their own.
+//   2. If the user wants the sale opt-out, either a "_BG" group is part of what we
+//      verified, or the recorded cookie has no "_BG" group at all — i.e. this site has no
+//      sale opt-out to get wrong. Anything else means the decisive control exists but we
+//      cannot currently see it.
+// Has a real consent decision actually been recorded on this site yet?
+//
+// Measured 2026-09-07 with the extension disabled, so this is the SITE's own behaviour:
+//   www.cnbc.com, fresh visit  -> groups=OSSTA_BG:1,... interactionCount=0,
+//                                 OptanonAlertBoxClosed absent, IsAlertBoxClosed() false,
+//                                 banner visible 1280x173, toggle opted IN
+//   www.marriott.com, settled -> groups=1:1,3:0,4:0,6:0  interactionCount=1,
+//                                 OptanonAlertBoxClosed set, IsAlertBoxClosedAndValid() true
+//
+// So OneTrust itself distinguishes "this is just the site default, nobody has chosen"
+// from "a choice is on record" — and a site default can otherwise look exactly like a
+// saved choice to a plain group comparison. Without this, an early check on a fresh
+// cnbc.com visit could match the default cookie and skip the flow entirely, leaving the
+// user opted in. `OptanonAlertBoxClosed` is accepted as a fallback because
+// ensureOneTrustChoiceRecorded() only ever writes it once a save is confirmed.
+function oneTrustInteractionRecorded() {
+  const cookies = document.cookie || '';
+  const raw = cookies
+    .split('; ')
+    .find((part) => part.startsWith('OptanonConsent='))
+    ?.slice('OptanonConsent='.length);
+  if (!raw) return false;
+  try {
+    const count = Number(decodeURIComponent(raw).match(/interactionCount=(\d+)/)?.[1] ?? '0');
+    if (Number.isFinite(count) && count >= 1) return true;
+  } catch (_) {}
+  return /(?:^|;\s*)OptanonAlertBoxClosed=/.test(cookies);
+}
+
+// Does this category actually encode one of the user's choices, or is its state fixed
+// regardless of what they picked?
+//
+// Answered by asking desiredOneTrustEntryState() itself rather than by re-matching ids or
+// label text: flip the four category preferences and see whether the answer changes. That
+// keeps a single source of truth (the regexes and id branches live in one place and can't
+// drift), and it correctly excludes both "Strictly Necessary"/"Always Active" rows and the
+// `uncategorized` catch-all — `uncategorized` is deliberately NOT flipped, so an entry that
+// only fell through to it reads as carrying no preference.
+//
+// This replaces an earlier rule that required a `C000x` or `_BG` id. That rule was written
+// from an inference which direct measurement later disproved, and it silently excluded
+// marriott.com, whose categories are real but numbered `1`/`3`/`4`/`6` and identified only
+// by their labels ("Functional Cookies", "Analytics Cookies", "Advertising, Sale, and
+// Share Cookies").
+function oneTrustEntryCarriesUserPreference(entry, prefs) {
+  const flipped = {
+    ...prefs,
+    functional: !prefs.functional,
+    analytics: !prefs.analytics,
+    advertising: !prefs.advertising,
+    ccpaDoNotSell: !prefs.ccpaDoNotSell,
+  };
+  const asIs = desiredOneTrustEntryState(entry, prefs);
+  const inverted = desiredOneTrustEntryState(entry, flipped);
+  return asIs !== null && inverted !== null && asIs !== inverted;
+}
+
+function oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds) {
+  const ids = Object.keys(expectedGroups);
+  if (!ids.length) return false;
+  // A site default is not a decision. See oneTrustInteractionRecorded().
+  if (!oneTrustInteractionRecorded()) return false;
+  // At least one category we verified has to actually encode a user choice. A preference
+  // center that has only partly rendered can otherwise expose nothing but always-active
+  // rows (measured on cnbc.com: an "Opt-Out Form"/"Always Active" row appears alongside
+  // the real opt-out), and matching those proves nothing about the user's preference.
+  if (!preferenceCarryingIds.length) return false;
+  if (prefs.ccpaDoNotSell === false) return true;
+  // The user wants the sale opt-out: either we verified a "_BG" group, or the recorded
+  // cookie has none at all (this site has no sale opt-out to get wrong — marriott.com
+  // expresses it inside an ordinary advertising category instead).
+  if (ids.some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id))) return true;
+  const recorded = readOneTrustConsentGroups();
+  return Boolean(recorded) && !Object.keys(recorded).some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id));
+}
+
+// ISOLATED-world twin of cmp-api-handler.js's oneTrustConsentAlreadySatisfied(). Both
+// worlds need it: the MAIN-world handler returning "not handled" is exactly what hands
+// the page to this one, so guarding only there would just move the repeat here.
+// See the full rationale (and the live cnbc.com measurements) on the MAIN-world copy.
+function oneTrustConsentAlreadySatisfied(prefs) {
+  if (typeof prefs?.ccpaDoNotSell !== 'boolean') return false;
+  if (hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) return false;
+
+  const expectedGroups = {};
+  const preferenceCarryingIds = [];
+  for (const entry of oneTrustCategoryToggles()) {
+    const desired = desiredOneTrustEntryState(entry, prefs);
+    if (desired === null) continue;
+    expectedGroups[entry.id] = desired;
+    if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(entry.id);
+    if (Boolean(entry.toggle?.checked) !== desired) return false;
+  }
+  if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
+
+  return oneTrustConsentGroupsStrictMatch(expectedGroups);
 }
 
 function selectorActions(selectors) {
@@ -3542,6 +3882,130 @@ async function waitForGodaddyModalDismissal(root, timeoutMs = 4000) {
     await delay(100);
   }
   return !hasVisibleSelectorWithin(root, [GODADDY_PRIVACY_MODAL_SELECTOR]);
+}
+
+// TrustArc's light-DOM notice bar ("Accept All" / "More Options") only ever exposes
+// accept — reject and per-category custom choices live in a preference manager that
+// TrustArc injects into an open shadow root (`.trustarc_newcm_container`) once "More
+// Options" is clicked. The declarative rules/cmps.json action executor can't reach
+// into shadow DOM, so reject/custom must run through here. Confirmed live on
+// developers.redhat.com 2026-08-12 — see docs/cmp-impact-map.md.
+const TRUSTARC_NOTICE_SELECTOR = '#truste-consent-track';
+const TRUSTARC_ACCEPT_ALL_SELECTOR = '#truste-consent-button';
+const TRUSTARC_MORE_OPTIONS_SELECTOR = '#truste-show-consent2';
+const TRUSTARC_SHADOW_HOST_SELECTOR = '.trustarc_newcm_container';
+
+async function executeTrustArcFlow(cmp, prefs) {
+  if (prefs.globalPreference === 'accept_all') {
+    return executeTrustArcAcceptAll();
+  }
+  return executeTrustArcRejectOrCustom(prefs);
+}
+
+async function executeTrustArcAcceptAll() {
+  const button = firstVisibleElement([TRUSTARC_ACCEPT_ALL_SELECTOR]);
+  if (!button) return null;
+  dispatchNativeClick(button) || dispatchSyntheticClick(button);
+  await waitForTrustArcDismissal();
+  return 'dom:trustarc';
+}
+
+async function executeTrustArcRejectOrCustom(prefs) {
+  // TrustArc's own preference-manager bundle can take a couple of seconds to load
+  // into the shadow root on a cold cache. The retry loop that re-invokes this whole
+  // flow also hides the "More Options" button as soon as it's clicked, so a host
+  // that already exists but isn't populated yet must NOT be treated as "click
+  // failed, give up" — only click "More Options" again if no host exists yet;
+  // otherwise keep polling the one already in flight.
+  const hostAlreadyPending = Boolean(document.querySelector(TRUSTARC_SHADOW_HOST_SELECTOR));
+  if (!hostAlreadyPending && !clickFirstVisible([TRUSTARC_MORE_OPTIONS_SELECTOR])) return null;
+
+  const root = await waitForTrustArcPreferenceManager();
+  if (!root) return null;
+
+  const isCustom = prefs.globalPreference === 'custom';
+  // The one-click "Decline All" shortcut isn't always rendered (confirmed live:
+  // present and visible on one session, present-but-display:none on another —
+  // likely gated by region/config, not something to assume). Fall back to the
+  // same manual toggle-off-then-submit path custom mode already uses whenever
+  // it isn't actionable, rather than failing outright.
+  const declineAllVisible = hasVisibleSelectorWithin(root, ['a.declineAllButtonLower']);
+  if (!isCustom && declineAllVisible) {
+    if (!clickFirstVisibleWithin(root, ['a.declineAllButtonLower'])) return null;
+  } else {
+    // Deployer-observed category naming (redhat.com, 2026-08-12): "Functional Cookies"
+    // covers analytics/performance in its own description, "Advertising Cookies" covers
+    // ad targeting/sharing. Only two categories are ever toggleable; "Required" is locked.
+    const wantFunctional = isCustom && (Boolean(prefs.functional) || Boolean(prefs.analytics));
+    const wantAdvertising = isCustom && Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+    const functionalOk = setTrustArcCategoryState(root, /functional/i, wantFunctional);
+    const advertisingOk = setTrustArcCategoryState(root, /advertising/i, wantAdvertising);
+    if (!functionalOk || !advertisingOk) return null;
+    await delay(200);
+    if (!clickFirstVisibleWithin(root, ['a.submit'])) return null;
+  }
+
+  // TrustArc saves the choice (cookie + shadow-DOM state) synchronously on the
+  // decline/submit click above — the "Preferences Submitted" confirmation and its
+  // Close button are purely cosmetic afterward. Don't block the return on
+  // dismissing them: runDOMHandler() gives every CMP a single hard 10s budget
+  // (DOM_TIMEOUT_MS) for the whole detect-through-report cycle, and TrustArc's
+  // cold shadow-DOM load can already spend a meaningful chunk of that just to
+  // reach this point. Blocking here previously meant the click had genuinely
+  // succeeded and visibly dismissed the banner, but runDOMHandler's own timeout
+  // fired first and returned null to main.js before this function's result could
+  // be reported — banner gone, but no activity ever recorded (confirmed live on
+  // developers.redhat.com 2026-08-15: reject/custom dismissed the banner but the
+  // popup counter never incremented, while accept_all — a single fast click with
+  // no confirmation step — recorded fine). Best-effort dismiss in the background.
+  waitForAnyVisibleWithin(root, ['a.close'], 4000).then((found) => {
+    if (found) clickFirstVisibleWithin(root, ['a.close']);
+  });
+  return isCustom ? 'dom:trustarc:custom' : 'dom:trustarc';
+}
+
+function findTrustArcPreferenceRoot() {
+  for (const host of document.querySelectorAll(TRUSTARC_SHADOW_HOST_SELECTOR)) {
+    const root = host.shadowRoot;
+    if (root && hasVisibleSelectorWithin(root, ['.cookiecat', 'a.declineAllButtonLower'])) {
+      return root;
+    }
+  }
+  return null;
+}
+
+async function waitForTrustArcPreferenceManager(timeoutMs = 8000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const root = findTrustArcPreferenceRoot();
+    if (root) return root;
+    await delay(100);
+  }
+  return null;
+}
+
+// TrustArc's preference manager marks each category's current In/Out choice with
+// aria-pressed on the option itself (found live via .cookiecat > .switch spans), so
+// state can be read back reliably instead of guessing from CSS class names.
+function setTrustArcCategoryState(root, categoryNamePattern, checked) {
+  const card = Array.from(root.querySelectorAll('.cookiecat'))
+    .find((c) => categoryNamePattern.test(c.querySelector('h3')?.textContent ?? ''));
+  if (!card) return true; // this deployer doesn't offer the category — nothing to toggle
+  const target = card.querySelector(checked ? '.switch span[aria-label^="In "]' : '.switch span[aria-label^="Out "]');
+  if (!target) return false;
+  if (target.getAttribute('aria-pressed') === 'true') return true;
+  return dispatchSyntheticClick(target);
+}
+
+async function waitForTrustArcDismissal(timeoutMs = 4000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const stillVisible = hasVisibleSelector([TRUSTARC_NOTICE_SELECTOR]) ||
+      hasVisibleSelector([TRUSTARC_SHADOW_HOST_SELECTOR]);
+    if (!stillVisible) return true;
+    await delay(100);
+  }
+  return false;
 }
 
 async function waitForInvestisCookieManagerDismissal(cmp) {
@@ -4983,11 +5447,15 @@ async function expandCookieControlCivicIabSections() {
 
 async function finalizeCookieControlCivicPreferences(cmp) {
   const controller = window.ClickControl ?? window.CookieControl;
-  const saved = clickFirstVisibleNative(['#ccc-dismiss-button', '.ccc-close-button']) ||
-    clickFirstVisible(['#ccc-dismiss-button', '.ccc-close-button']);
-  if (!saved) return false;
 
-  if (await waitForDismissal(cmp, selectorActions(cookieControlCivicDismissSelectors()), 1500)) {
+  // Not every deployment exposes #ccc-dismiss-button / .ccc-close-button (confirmed live:
+  // childrenscommissioner.gov.uk's preference panel has neither) — a miss here must fall
+  // through to the other close mechanisms below rather than giving up immediately, or
+  // reject/custom can never finish saving on those sites even though a real close control
+  // exists.
+  const dismissClicked = clickFirstVisibleNative(['#ccc-dismiss-button', '.ccc-close-button']) ||
+    clickFirstVisible(['#ccc-dismiss-button', '.ccc-close-button']);
+  if (dismissClicked && (await waitForDismissal(cmp, selectorActions(cookieControlCivicDismissSelectors()), 1500))) {
     return true;
   }
 
@@ -5000,6 +5468,13 @@ async function finalizeCookieControlCivicPreferences(cmp) {
     } catch (_) {}
   }
 
+  // #ccc-close is a plain "close the panel" control that preserves whatever toggle
+  // states were just set (live-verified: toggling only Analytics on and clicking
+  // #ccc-close saved {"analytics":"accepted"} with marketing left out entirely).
+  // This must never fall back to #ccc-recommended-settings ("I Accept Cookies") as a
+  // substitute close button — live-verified that control unconditionally accepts every
+  // category regardless of current toggle state, which would silently turn a real
+  // reject/custom selection into an accept-all outcome.
   const closed = clickFirstVisibleNative(['#ccc-close']) ||
     clickFirstVisible(['#ccc-close']);
   if (!closed) return false;
@@ -5158,14 +5633,15 @@ async function waitForAriaToggleState(control, checked, timeoutMs = 700) {
 }
 
 async function applyClickioAllOffAcrossTabs() {
-  const tabSelectors = [
-    '.cl-consent-tabs__item',
-    "[title='Legitimate interest']",
-    "[title='Manage partners']",
-  ];
+  // Clickio's tab nav ("Purposes" / "Legitimate interest" / "Manage partners") is only
+  // reachable through the localized `title` text on older assumptions here — every real
+  // deployment inspected instead exposes a stable `data-role="b_tab"` on each nav link,
+  // regardless of language, so tab-switching must key off that rather than English text.
+  const tabs = Array.from(document.querySelectorAll('[data-role="b_tab"]')).filter(isVisible);
+  const iterations = tabs.length > 0 ? tabs : [null];
 
-  for (const selector of tabSelectors) {
-    const tab = firstVisibleElement([selector]);
+  let clickedAny = false;
+  for (const tab of iterations) {
     if (tab) {
       dispatchNativeClick(tab) || dispatchSyntheticClick(tab);
       await delay(150);
@@ -5175,10 +5651,14 @@ async function applyClickioAllOffAcrossTabs() {
       '.cl-consent-tabs__content [data-role="alloff"]',
     ]);
     if (allOff) {
-      dispatchNativeClick(allOff) || dispatchSyntheticClick(allOff);
+      if (dispatchNativeClick(allOff) || dispatchSyntheticClick(allOff)) {
+        clickedAny = true;
+      }
       await delay(120);
     }
   }
+
+  return clickedAny;
 }
 
 async function setPrivacyManagerSliderState(patterns, checked) {
@@ -5433,6 +5913,33 @@ function restoreScrollPosition(position) {
   } catch (_) {}
 }
 
+function captureFocusedElement() {
+  try {
+    return document.activeElement ?? null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function restoreFocusedElement(previouslyFocused) {
+  try {
+    const current = document.activeElement;
+    if (!current || current === previouslyFocused) return;
+    if (previouslyFocused &&
+        previouslyFocused !== document.body &&
+        previouslyFocused !== document.documentElement &&
+        typeof previouslyFocused.focus === 'function' &&
+        document.contains(previouslyFocused)) {
+      previouslyFocused.focus({ preventScroll: true });
+      return;
+    }
+    // No meaningful prior focus (typically <body>, the common default) — release
+    // focus from whatever button the flow last clicked rather than leaving it
+    // stranded there.
+    if (typeof current.blur === 'function') current.blur();
+  } catch (_) {}
+}
+
 function isVisible(el) {
   const rect = el.getBoundingClientRect();
   const style = getComputedStyle(el);
@@ -5546,19 +6053,71 @@ function readOneTrustConsentGroups() {
   }
 }
 
+// Strict verification, with a patient last-resort fallback kept OUT of the polling loop.
+//
+// Three attempts at this rule, each corrected by a real failure:
+//  1. Tolerant from the start → declared success before the opt-out was written
+//     (`CNBC (Accept + CCPA Opt-Out)` left the user opted IN).
+//  2. Strict forever → a group OneTrust never records in `groups=` (CCPA "_BG" opt-outs)
+//     read as permanent failure, so the flow never concluded success, never recorded the
+//     choice, and the site re-prompted on every page view (live cnbc.com report).
+//  3. Tolerant at the normal 2s deadline → still too eager: cnbc.com needs longer than
+//     that to settle, so accepting early stopped work it hadn't finished.
+//
+// So: poll STRICTLY, and only after a deliberately patient window fall back to the
+// weaker evidence — consent was written, and every group we can actually see holds what
+// we asked for. Absence alone is never sufficient (some expected group must be present),
+// so "nothing written" still reads as failure.
+function oneTrustConsentGroupsStrictMatch(expectedGroups) {
+  const groups = readOneTrustConsentGroups();
+  return Boolean(groups &&
+    Object.entries(expectedGroups).every(([group, expected]) => groups[group] === Boolean(expected)));
+}
+
+// The fallback is deliberately narrow: it only forgives an absent group whose id looks
+// like a CCPA opt-out ("_BG" suffix), because those are the ones OneTrust genuinely does
+// not record in `groups=`. An ordinary C000x category that is missing almost always just
+// means "not written yet", and forgiving those made cnbc.com stop working before it had
+// finished — so those stay strict and keep the flow trying.
+function oneTrustConsentGroupsAcceptableAtDeadline(expectedGroups) {
+  const groups = readOneTrustConsentGroups();
+  if (!groups) return false;
+  let sawPresentGroup = false;
+  for (const [group, expected] of Object.entries(expectedGroups)) {
+    if (!(group in groups)) {
+      // Cookie can't speak for this group. Only a CCPA "_BG" opt-out gets the benefit of
+      // the doubt, and even then only if the control itself corroborates it: an unflipped
+      // toggle is positive evidence the save has NOT finished, and accepting there is
+      // what left `CNBC (Accept + CCPA Opt-Out)` opted IN. Absent cookie AND absent
+      // control is the only genuinely unverifiable case.
+      if (!ONETRUST_CCPA_GROUP_ID_RE.test(group)) return false;
+      const toggle = document.getElementById(`ot-group-id-${group}`);
+      if (toggle && Boolean(toggle.checked) !== Boolean(expected)) return false;
+      continue;
+    }
+    sawPresentGroup = true;
+    if (groups[group] !== Boolean(expected)) return false;
+  }
+  return sawPresentGroup;
+}
+
 async function waitForOneTrustConsentGroups(expectedGroups, timeoutMs) {
   if (!expectedGroups || Object.keys(expectedGroups).length === 0) return true;
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    const groups = readOneTrustConsentGroups();
-    if (groups && Object.entries(expectedGroups).every(([group, expected]) => groups[group] === expected)) {
-      return true;
-    }
+    if (oneTrustConsentGroupsStrictMatch(expectedGroups)) return true;
     await delay(100);
   }
-  const groups = readOneTrustConsentGroups();
-  return Boolean(groups &&
-    Object.entries(expectedGroups).every(([group, expected]) => groups[group] === expected));
+  return oneTrustConsentGroupsStrictMatch(expectedGroups);
+}
+
+// Final "did the save actually take?" decision. Patient on purpose: this runs once, after
+// the click, and being slow here is far cheaper than concluding either failure (which
+// re-runs the whole flow) or success (which stops work that hasn't finished) too early.
+async function confirmOneTrustConsentSaved(expectedGroups) {
+  if (!expectedGroups || Object.keys(expectedGroups).length === 0) return true;
+  if (await waitForOneTrustConsentGroups(expectedGroups, 6000)) return true;
+  return oneTrustConsentGroupsAcceptableAtDeadline(expectedGroups);
 }
 
 function disableVisibleOneTrustToggles() {
