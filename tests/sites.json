@@ -742,18 +742,11 @@
       "region": "EU",
       "locale": "fr-FR",
       "acceptLanguage": "fr-FR,fr;q=0.9,en;q=0.8",
-      "cmp": "Didomi",
-      "tier": "site-specific",
-      "bannerSelectors": [
-        "#didomi-host",
-        "#didomi-popup",
-        ".didomi-notice-popup"
-      ],
-      "consentSelectors": [
-        ".didomi-continue-without-agreeing",
-        "#didomi-notice-agree-button",
-        "#didomi-notice-learn-more-button"
-      ]
+      "cmp": "Didomi (consent-or-pay)",
+      "tier": "n/a",
+      "note": "The only non-accept control is \"Refuser et s'abonner\". Any refusal, including a correct Didomi API reject, redirects to membre.20minutes.fr/abonnement/inscription/ and the notice returns on the next visit, so reject/custom is reported as accept-or-pay via ACCEPT_OR_WARN_SITES. Confirmed live 2026-12-13.",
+      "bannerSelectors": [],
+      "consentSelectors": []
     },
     {
       "name": "Le Parisien",

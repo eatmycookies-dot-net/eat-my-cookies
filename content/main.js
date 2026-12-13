@@ -145,6 +145,23 @@ const ACCEPT_OR_WARN_SITES = {
     detectSelectors: ['#appconsent', 'iframe[title="Consent window"]', '.fig-consent-banner__button', '.fig-consent-banner__accept'],
     acceptSelectors: ['.fig-consent-banner__accept', '.button__acceptAll'],
   },
+  'www.20minutes.fr': {
+    // Confirmed live 2026-12-13 (non-VPN): the Didomi notice's only non-accept
+    // control is "Refuser et s'abonner". Any refusal — the notice button or a
+    // correct Didomi API reject (every purpose stored as disabled) — makes the
+    // site redirect to membre.20minutes.fr/abonnement/inscription/, and the
+    // notice comes back on the next visit. Auto-rejecting therefore repeats on
+    // every page load until the loop breaker auto-disables the extension here.
+    // Detection keys on the paid-refusal wording so a future free reject falls
+    // back to the generic Didomi path instead of staying flagged.
+    reason: 'Refusing cookies on 20 Minutes redirects to a paid subscription page, and the cookie notice returns on the next visit. Accepting is the only free path to the content.',
+    detectSelectors: ["text:refuser et s'abonner", 'text:refuser et s’abonner'],
+    // Didomi renders the notice a few seconds after DOMContentLoaded here; a
+    // miss falls through to the generic Didomi reject, which restarts the loop.
+    detectTimeoutMs: 10000,
+    watchSelectors: ['#didomi-notice', '#didomi-popup'],
+    acceptSelectors: ['#didomi-notice-agree-button', 'text:accepter et fermer'],
+  },
   'www.abc.es': {
     reason: 'Rejecting cookies requires a paid subscription (€3.99+/month). Accept is the only free path.',
     detectSelectors: [
@@ -1386,7 +1403,7 @@ async function handleSiteSpecificFlow(siteOverrides, prefs) {
   const config = ACCEPT_OR_WARN_SITES[site];
   if (!config) return false;
 
-  const visible = await waitForSiteSelectors(config.detectSelectors, 4000);
+  const visible = await waitForSiteSelectors(config.detectSelectors, config.detectTimeoutMs ?? 4000);
   if (!visible) return false;
 
   const canAutoAccept = prefs.globalPreference === 'accept_all' || siteOverrides.alwaysAccept;

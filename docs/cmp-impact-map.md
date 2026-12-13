@@ -54,7 +54,7 @@ Fixed in `content/main.js` (the only one of the four duplicated copies of this g
 | `main.js` → `handleDW` | dw.com, bernstein-sanitarios.pt |
 | `main.js` → `handleEuronews` | euronews.com |
 | `main.js` → `handleLeMonde` | lemonde.fr |
-| `main.js` → `ACCEPT_OR_WARN_SITES` | repubblica.it, lefigaro.fr, abc.es, lavanguardia.com, corriere.it, ilsole24ore.com, lastampa.it, ilmessaggero.it |
+| `main.js` → `ACCEPT_OR_WARN_SITES` | repubblica.it, lefigaro.fr, 20minutes.fr, abc.es, lavanguardia.com, corriere.it, ilsole24ore.com, lastampa.it, ilmessaggero.it |
 
 ---
 

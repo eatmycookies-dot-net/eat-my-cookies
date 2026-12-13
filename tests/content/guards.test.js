@@ -2887,3 +2887,23 @@ describe('watcher / frame-handler performance guards', () => {
     }
   });
 });
+
+describe('main.js — 20 Minutes consent-or-pay classification (live-verified 2026-12-13)', () => {
+  const source = readSource('content/main.js');
+
+  it('routes 20minutes.fr through ACCEPT_OR_WARN_SITES, keyed on the paid-refusal wording', () => {
+    // Any refusal on 20minutes.fr (notice button or a correct Didomi API reject)
+    // redirects to the subscription page and the notice returns on the next
+    // visit, so auto-rejecting repeated until the loop breaker auto-disabled
+    // the extension. Detection must key on the paid-refusal text so a future
+    // free reject falls back to the generic Didomi path.
+    expect(source).toContain("'www.20minutes.fr': {");
+    expect(source).toContain(`detectSelectors: ["text:refuser et s'abonner", 'text:refuser et s’abonner'],`);
+    expect(source).toContain("acceptSelectors: ['#didomi-notice-agree-button', 'text:accepter et fermer'],");
+  });
+
+  it('waits long enough for the late Didomi notice before falling through to the generic reject', () => {
+    expect(source).toContain('detectTimeoutMs: 10000,');
+    expect(source).toContain('await waitForSiteSelectors(config.detectSelectors, config.detectTimeoutMs ?? 4000);');
+  });
+});
