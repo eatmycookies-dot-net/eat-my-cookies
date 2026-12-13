@@ -1753,6 +1753,251 @@ groups at their custom values (`C0002:0,C0004:0`) — the new preference is sile
 no surface is visible. Confirmed identical on the pre-fix baseline, so it is pre-existing and not a
 regression from this work. Logged in `private/human-validation-backlog.md`.
 
+### Ninth iteration (2026-09-07): marriott.com — measured at last, and the rule that excluded it
+
+**User report:** "still not recording correctly the choices I've made, showing the banner
+dismissal 4 times and then reappearing 4x again for every new page I visit."
+
+**The thing that unblocked eight iterations of guessing: marriott.com is observable.** Every
+prior iteration was written blind on the belief that Akamai makes the site unreachable. That is
+true of the Playwright harness — and only of the Playwright harness. Confirmed 2026-09-07:
+
+| route | result |
+|---|---|
+| `curl` with a real Chrome UA | 403 |
+| Playwright headless (`chromium` channel) | 403, `title: "Access Denied"`, 208-byte body |
+| Playwright **headed** | HTTP 200 but still the Akamai denial page, same 208-byte body |
+| headed + `ignoreDefaultArgs:['--enable-automation']` + `--disable-blink-features=AutomationControlled` + `navigator.webdriver` shim + retry | still denied |
+| **an ordinary browser session** | **fully reachable** |
+
+Do not re-attempt the anti-detection tricks; they are recorded here so nobody spends the time
+again. Note `www.cnbc.com` is the exact opposite (reachable from Playwright, blocked in the
+in-app browser) — neither result generalizes to the other host.
+
+**What the live site actually is** (OneTrust `202411.2.0`, geolocation `US;NY`):
+
+- **Numeric group ids**: `1` Strictly Necessary (always active), `2` Performance, `3`
+  Functional, `4` Advertising/Sale/Share, `6` Analytics, plus `C0005` Social Media whose
+  `Parent` is `4`. **No `_BG` group anywhere**, despite being a US CCPA deployment — the sale
+  opt-out lives inside ordinary category `4`.
+- **No `#onetrust-banner-sdk` element at all.** `#onetrust-pc-sdk` is `display:none`;
+  `#onetrust-consent-sdk` is `display:block` with a **0x0** rect.
+- `#ot-sdk-btn` ("Tracking Preferences") is an `<a class="ot-sdk-show-settings">`,
+  **permanently visible at ~131x54 on every page**, whatever the consent state.
+- `OneTrust.Accept` **does not exist** on this build; the accept-all method is
+  `OneTrust.AllowAll`.
+- Settled cookie: `groups=1:1,3:0,4:0,6:0`, `interactionCount=1`, `OptanonAlertBoxClosed` set.
+
+**Root cause.** The eighth iteration's "already satisfied" skip could never fire here, because
+`oneTrustExpectationIsDecisive()` required a `C000x` or `_BG` group id and Marriott has neither.
+So on every page the extension re-opened the hidden preference center and re-applied a choice
+already recorded — the reported symptom exactly.
+
+**That id rule was also protecting cnbc.com for the wrong reason, which measurement exposed.**
+It was written from an inference: that during partial hydration cnbc.com's incidental numeric
+groups (`1`, `4`, `6`, `7`) appeared as DOM rows and matched on their own. Direct measurement
+disproved it — cnbc.com's only `[data-optanongroupid]` rows are `OSSTA_BG` and `OOF`; the
+numeric groups exist solely in the cookie. Measuring again with the extension **disabled**, so
+as to see the site's own behaviour, found the real hazard:
+
+| | fresh cnbc.com visit (site default) | settled marriott.com (real choice) |
+|---|---|---|
+| `groups` | `OSSTA_BG:1,...` (opted **in**) | `1:1,3:0,4:0,6:0` |
+| `interactionCount` | **`0`** | **`1`** |
+| `OptanonAlertBoxClosed` | absent | present |
+| banner | visible, 1280x173 | no banner element exists |
+
+A site's **default** cookie is indistinguishable from a saved choice under a plain group
+comparison. That, not group-id shape, is what could make an early check skip a real prompt.
+
+**Fix — two rules, both derived from measurement rather than inference:**
+
+1. `oneTrustInteractionRecorded()` — skip only when OneTrust itself says a decision exists
+   (`interactionCount >= 1`, or `OptanonAlertBoxClosed`, which `ensureOneTrustChoiceRecorded()`
+   only ever writes after a confirmed save). A site default can no longer be mistaken for a
+   choice, on any host, whatever its group ids look like.
+2. `oneTrustEntryCarriesUserPreference()` — at least one verified category must actually encode
+   a user choice. Derived by asking `desiredOneTrustEntryState()` itself: flip the four category
+   preferences and see whether its answer changes. Single source of truth, so the ids and label
+   regexes cannot drift from it; `uncategorized` is deliberately not flipped, so a catch-all
+   fallback correctly reads as carrying no preference. This is what excludes cnbc.com's
+   "Opt-Out Form / Always Active" (`OOF`) row, whose state is fixed regardless of preference.
+
+The narrow sale-opt-out protection is unchanged: when the user wants the opt-out, either a `_BG`
+group was verified or the cookie proves the site has none.
+
+**New fixture `tests/fixtures/onetrust-reload/marriott-onetrust.html`**, built from the live
+measurements above rather than from assumption — numeric ids, no banner element, 0x0 consent
+shell, permanently visible footer opener, `AllowAll` instead of `Accept`:
+
+| | without the fix | with the fix |
+|---|---|---|
+| PC opens across 4 page views | **8**, on page views **1, 2, 3 and 4** | 2, confined to page view 1 |
+| saves | **4** | 1 |
+| reported actions | **4** | 1 |
+
+**Validation.** 7/7 reload-loop suite. Live cnbc.com re-measured end-to-end, since this changed
+the rule that protects it — accept_all + CCPA opt-out ends at `OSSTA_BG:0` with the toggle
+`false` and 1 action; reject_all across 3 pages holds at 1 action with no banner on pages 2-3.
+`CNBC (Accept + CCPA Opt-Out)` 4x (2 PASS + 2 SKIP "no banner detected", 0 FAIL — the live
+end-state measurement above is what actually settles that scenario, since a SKIP is ambiguous).
+348 unit tests and static checks clean.
+
+### Tenth iteration (2026-09-07): the ninth was tested in one mode, and one mode was a no-op
+
+**User report after the ninth iteration shipped:** the repeats reduced but did not stop ("still
+between 2 and 3"), and worse — "if I click on the marriott logo, it shows up again and never
+takes action, making the user select the option manually on the open modal and then showing up
+again and again and again, each of them requiring user action."
+
+Also stated plainly, and correctly, as a standing requirement: **accept_all, reject_all, custom
+and the CCPA combinations are all mandatory.** Verifying one mode and treating the rest as
+optional is how this site stayed broken across nine iterations.
+
+**Testing the matrix found the real defect immediately.** Running all four modes against the
+marriott.com fixture:
+
+| mode | before this iteration |
+|---|---|
+| `reject_all` | PASS |
+| **`accept_all`** | **FAIL — 0 saves, 0 actions, cookie untouched** |
+| `accept_all` + CCPA do-not-sell | PASS |
+| `custom` | PASS |
+
+Plain `accept_all` did *nothing at all* on marriott.com, and had been doing nothing all along.
+Two independent bail-outs lined up: `shouldUseOneTrustPrivacyCenterAccept()` returned `false` for
+any `ccpaDoNotSell === false` preference, and the simple accept branch then returned `false`
+because no actionable surface is visible — which on this host is always true, since **no
+`#onetrust-banner-sdk` element exists**. The hybrid mode passed only because `ccpaDoNotSell`
+being `true` sent it down a different path. One mode's PASS was hiding another mode's total
+failure.
+
+**Fixes:**
+
+1. **`accept_all` with nothing on screen now uses the preference center.** The "just click the
+   banner" early-out only makes sense when there is a banner to click, so it is now conditional
+   on an actionable surface actually being visible. Previously this combination silently did
+   nothing on any OneTrust site that never shows a banner.
+2. **`OneTrust.AllowAll` fallback.** marriott.com's build (`202411.2.0`) exposes `AllowAll` and
+   has **no `Accept` at all**, so every `Accept`-only call there was a silent no-op. Additive —
+   sites that have `Accept` keep using it.
+3. **Never leave a preference center we opened ourselves on screen.** This is the mechanism
+   behind "never takes action, making the user select the option manually". Every failure path
+   below `openOneTrustPreferenceCenter()` — the panel never becoming actionable, a failed commit
+   — used to `return false` with the panel still open, handing the user manual work the
+   extension exists to remove. `abandonOneTrustSurfaceWeOpened()` now closes it, and only ever
+   closes a surface *this run opened*: a real banner the site put up on its own must stay
+   visible, because the user still needs to see it.
+
+**The fixture was also unfaithful in the way that mattered.** It modelled page loads only, while
+the reported trigger is the site logo — and marriott.com is a Next.js SPA, so that is a
+`pushState` route change with **no document load at all**, bypassing every document-scoped guard
+while the app re-renders OneTrust's surface. The fixture now performs that route change, and
+every mode asserts three things after it: the preference was actually applied, nothing was
+re-opened, and **nothing was left open**.
+
+| marriott.com fixture, all four modes | result |
+|---|---|
+| groups written | correct for each mode (`accept_all` → `1:1,3:1,4:1,6:1`; hybrid → `4:0`; custom → `3:1,4:0,6:0`) |
+| preference center opens | confined to page view 1 |
+| saves / recorded actions | 1 / 1 per mode |
+| left open after the SPA route change | never |
+
+**Validation.** 10/10 reload-loop suite (7 prior cases plus the four-mode matrix). Live OneTrust
+regression sweep, weighted toward the accept path since that gate changed for every OneTrust
+site — `RBC Royal Bank` accept **and** reject, `Hydro-Quebec` accept and reject, `FIFA` ×2,
+`KPMG`, `Thomson Reuters` ×2. 351 unit tests and static checks clean.
+
+**Standing lesson, recorded because it has now cost ten iterations:** a fixture that exercises
+one preference mode, or only document loads on a client-side-routed site, will keep reporting
+PASS while the site stays broken. Run the whole matrix, and model the navigation the user
+actually described.
+
+### Eleventh iteration (2026-09-07): stop writing fixtures, run the real SDK
+
+**User report after the tenth iteration:** "a lot of explanation, a lot of BS. Still didn't
+work… On click of the logo, this is what I get - opened. Going to other pages continues to
+dismiss modals multiple times." Followed by the instruction that actually solved it:
+
+> Try something different - download the code from Marriott homepage and try to run it as a
+> local version so you can see exactly what's going on and test e2e without getting blocked by
+> Akamai. Keep it simple and try to reproduce the issue first. Pay attention to the scripts
+> loaded and what they do.
+
+**The unlock.** Akamai protects marriott.com's own HTML. It does **not** protect
+`cdn.cookielaw.org`. So the real OneTrust SDK (`otSDKStub.js` + `otBannerSdk.js` `202411.2.0`)
+and Marriott's real published domain config can simply be downloaded and served under the real
+hostname, with only Marriott's HTML replaced by a minimal page carrying the same OneTrust
+bootstrap markup. That is `tests/marriott-onetrust-modes.js` and
+`tests/fixtures/marriott-live/`.
+
+**The bug was invisible to every hand-written fixture, by construction.** Running the real SDK
+across all four modes exposed it in one run:
+
+| mode | wanted | bulk call actually wrote |
+|---|---|---|
+| `reject_all` | `3:0,4:0,6:0` | `3:0,4:0,6:0` ✅ |
+| `accept_all` | `3:1,4:1,6:1` | `3:1,4:1,6:1` ✅ |
+| **`accept_all` + CCPA opt-out** | `3:1,4:0,6:1` | **`3:0,4:0,6:0`** ❌ |
+| **`custom`** | `3:1,4:0,6:0` | **nothing at all** ❌ |
+
+`syncOneTrustConsent()` applied consent with a bulk `RejectAll()` / `Accept()`. A bulk call can
+express exactly two states — everything off, everything on. For any preference in between it
+wrote a state the user never chose, and because the next page load compares the recorded groups
+against what was actually wanted, it saw a mismatch and applied again. `interactionCount`
+climbed 1 → 2 → 3 across three page views and would never have stopped. **That** is "continues
+to dismiss modals multiple times": the mismatch also kept `oneTrustConsentAlreadySatisfied()`
+permanently false, so the DOM path kept re-opening the preference center too. The two uniform
+modes converged and looked fine, which is why nine iterations of single-mode fixture testing
+reported PASS.
+
+A stub cannot reproduce this: implement `UpdateConsent` as a plain setter and a bulk call looks
+equivalent. Only the real SDK's own persistence makes the difference visible.
+
+**Fixes:**
+
+1. **`applyOneTrustExpectedGroupsViaApi()`** — apply the user's actual per-category profile
+   through `OneTrust.UpdateConsent('Category', '<id>:<0|1>')`, per group. Tried first, always.
+2. **`oneTrustUniformBulkState()`** — the bulk call survives only as a fallback, and only when
+   it says *exactly* the same thing (all-off or all-on). When the category controls are not
+   readable yet and the preference is mixed, the resync now waits instead of burning its one
+   attempt on a wrong write — which is what recorded `accept_all + CCPA opt-out` as all-off.
+3. **`custom` is no longer skipped** by the resync. It was returning early, so on a site that
+   never shows a banner a custom profile was never applied at all.
+4. **`startOneTrustResyncWatch()`** — the fixed 120/400/1200/2500ms ladder could expire before
+   OneTrust rendered its controls; `custom` then applied on page 1 in some runs and page 2 in
+   others, purely on timing. A bounded 12s poll removes the race.
+5. **The resync now reports** (`cmp_api:OneTrust:resync`). It was applying real consent and
+   telling nobody, so the counter never moved on sites handled this way. It re-checks
+   visibility first — reporting success with a prompt still on screen would conflate "consent
+   recorded" with "the user can see the page" — and deliberately does **not** mark the page
+   handled, because on a reload-on-save host the pre-handle/flush mechanism owns that.
+6. **Session-scoped profile marker** (`oneTrustResyncProfileKey()`) — a group the site never
+   records in `groups=` keeps the "already satisfied" check permanently false, so a
+   page-scoped latch alone let the resync re-apply and re-count on every navigation. Now once
+   per host per profile; changing the preference applies again.
+
+**Result — all four modes, real SDK, three page loads plus a same-document route change:**
+
+| mode | recorded groups | later pages | modal opened | actions |
+|---|---|---|---|---|
+| `reject_all` | `1:1,3:0,4:0,6:0` | unchanged | none | 1 |
+| `accept_all` | `1:1,3:1,4:1,6:1` | unchanged | none | 1 |
+| `accept_all` + CCPA | `1:1,3:1,4:0,6:1` | unchanged | none | 1 |
+| `custom` | `1:1,3:1,4:0,6:0` | unchanged | none | 1 |
+
+Zero preference centers opened, on any mode — the extension now applies consent silently
+through the API and the user never sees a modal at all.
+
+**Validation.** `npm run test:e2e:marriott` 4/4; `npm run test:e2e:onetrust-reload` 10/10; live
+OneTrust sweep 11 PASS / 4 SKIP / **0 FAIL** (FIFA ×2, KPMG, Thomson Reuters ×2, RBC ×2,
+Hydro-Québec ×2, CNBC ×2, NBC News, MLB, Reuters, Investopedia); 356 unit tests; static checks.
+
+**Standing lesson.** Ten iterations were spent on fixtures that passed while the site stayed
+broken. When a site cannot be driven directly, check whether its *CMP vendor's* assets can be —
+they usually can, and serving the real SDK under the real hostname is both simpler and
+enormously more faithful than reimplementing its behaviour.
+
 ### Popup Settings panel double scrollbar (2026-09-06)
 
 Reported with a screenshot showing two scrollbars in the Settings panel once enough site exceptions

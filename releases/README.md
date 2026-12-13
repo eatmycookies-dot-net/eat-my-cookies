@@ -8,6 +8,42 @@ Cookie banners are annoying. Eat My Cookies is a free Chrome extension that hand
 
 ## v1.4.0
 
+### OneTrust — custom and "accept all except do-not-sell" were being saved wrong, and re-applied on every page
+
+- This is the root cause behind the repeated consent pop-ups on marriott.com. When the extension applied your preferences quietly in the background (on sites that never show a banner), it used the consent library's "reject everything" / "accept everything" commands. Those can only express two states — all off, or all on. **Any preference in between was saved as something you never chose**: "accept all except the do-not-sell opt-out" was recorded as everything off, and a Custom profile was not applied at all.
+- Worse, it could not settle. Each new page compared what was saved against what you actually asked for, saw they differed, and applied again — so the extension re-did consent on every single page view, forever, and kept re-opening the site's preferences panel while doing it. The two "uniform" modes (Reject All, Accept All) happened to land exactly and looked fine, which is why this went unnoticed for so long.
+- Now the extension writes each category individually, so your real profile is saved exactly. The bulk shortcut is only used when it means precisely the same thing. If the site's category controls aren't ready yet, it waits rather than writing an approximation.
+- Custom mode is no longer skipped on such sites, and a timing bug that could leave any preference unapplied until the second page was fixed.
+- The extension also now records these background applications in your activity, and repeats them at most once per site per preference — previously it did real consent work and reported nothing.
+- **Result on marriott.com, all four modes:** the correct per-category state is saved on the first page, stays put across later pages and in-site navigation, and **no preferences panel is ever opened at all** — you no longer see a modal.
+
+### Testing — marriott.com is now genuinely covered
+
+- marriott.com blocks automated browsers, so every previous fix for it was written blind against a hand-made imitation of its cookie banner — and each one passed while the real site stayed broken. The bug above is impossible to catch that way: a simplified imitation makes the wrong approach look equivalent to the right one.
+- Its cookie-consent vendor's files are not blocked, so the test suite now runs **the real consent library and Marriott's real published configuration**, served under the real address, with only Marriott's own page substituted. All four preference modes are checked end to end, including clicking the site logo (which changes pages without reloading — the exact action reported as broken).
+
+### OneTrust — "Accept All" did nothing on sites that never show a banner
+
+- Found by testing every preference mode against marriott.com instead of just one: **"Accept All" was silently doing nothing there at all** — no save, no recorded action, cookie untouched — while Reject All, Custom, and Accept-All-with-the-do-not-sell-opt-out all worked. Two separate shortcuts lined up: the extension skips the detailed preferences panel when it can just click an "Accept All" button on the banner, and it also gives up when no banner is on screen. On a site that never shows a banner, those two combine into doing nothing.
+- Fixed so the shortcut only applies when there is actually something on screen to click. Where there isn't, the extension now opens the site's preferences panel and applies your choice there — which is the only way to apply it at all on such a site.
+- Also added support for an older variant of the consent library that provides a differently-named "allow everything" command. Marriott runs that variant, so every attempt to accept there was previously a no-op.
+
+### OneTrust — the extension could leave a settings panel open for you to deal with
+
+- Reported on marriott.com: "it shows up again and never takes action, making the user select the option manually on the open modal and then showing up again and again and again, each of them requiring user action."
+- The cause: when the extension opened a site's hidden preferences panel and then could not finish — the panel never becoming usable, or the save not verifying — it simply stopped, leaving the panel open on screen. That is worse than never opening it, because it hands you the manual work the extension exists to remove.
+- The extension now always closes a panel it opened itself if it cannot complete. It deliberately never closes a banner the site put up on its own — you should still see those.
+- Separately, the test for this site only simulated full page loads, while the reported trigger was clicking the Marriott logo. Marriott changes pages without reloading, which skips checks that only run on a real page load. The test now reproduces that navigation, and every preference mode is checked against it for three things: your choice was applied, nothing re-opened, and nothing was left on screen.
+
+### OneTrust — marriott.com kept re-applying a choice it had already saved
+
+- Reported across several rounds: "still not recording correctly the choices I've made, showing the banner dismissal 4 times and then reappearing 4x again for every new page I visit."
+- Every previous attempt at this site was made without ever seeing it, on the belief that its bot protection made it unobservable. That turned out to be only half true — it blocks automated test tooling, but the site loads normally in an ordinary browser, where it could finally be inspected directly. Doing so showed Marriott's cookie banner setup is unlike every other site the extension supports: its consent categories are numbered rather than using the standard naming, there is no cookie banner on the page at all (only a permanent "Tracking Preferences" link in the footer), and the standard "accept everything" command the industry-wide library normally provides simply doesn't exist in Marriott's version.
+- The numbering was the actual bug. The check added a day earlier — "the site already has your answer, leave it alone" — only recognised categories using the standard naming, so on Marriott it never applied, and the extension re-opened the hidden preferences panel to re-save an identical choice on every page.
+- Fixed generically rather than with a Marriott special case, and the fix also corrected a weaker rule underneath it. The extension now decides "already handled" from two signals the consent library itself provides: whether a real decision has been recorded at all (as opposed to the site's untouched defaults, which can otherwise look identical), and whether the categories it checked actually reflect one of your choices rather than being permanently-on entries. Measured across four pages on a faithful reproduction of Marriott's setup: **8 panel openings, 4 saves and 4 counted cookies before the fix; 1 save and 1 counted cookie after.**
+- Because this replaced the rule protecting `cnbc.com`, that site's outcome was re-measured end-to-end on the live site rather than trusted to a test verdict: both "reject all" and "accept all with the California do-not-sell opt-out" end in the correct saved state, and browsing three pages records a single action.
+- One thing deliberately not changed: Marriott's version of the consent library has no "accept all" command, so "Accept All" mode on that site goes through a different path that could not be verified automatically. Flagged for a manual check rather than adjusted on an assumption.
+
 ### OneTrust — the choice now sticks instead of being re-applied on every page
 
 - Reported live on `cnbc.com`: the consent modal appeared and was dismissed again on every single page, and the "cookies eaten" counter climbed for what was really one decision. Measured on the real site with the real extension: three page views produced three separate actions even though the opt-out was already recorded in OneTrust's own cookie at the moment each page loaded — and `cnbc.com` shows no banner at all on those loads. The extension was opening OneTrust's hidden preference center *itself*, every time, to re-apply a choice that was already saved. Nothing in the OneTrust paths ever asked "is this already done?"; they only checked whether consent controls existed, and a permanent footer "Your Privacy Choices" link always qualifies.

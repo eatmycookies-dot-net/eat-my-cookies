@@ -10,7 +10,7 @@ Cookie banners are annoying. Eat My Cookies is a free Chrome extension that hand
 
 This repo is intentionally split like this:
 
-- Node.js for normal development work
+- Node.js (see `.nvmrc`) for normal development work
 - Python only for the optional icon-art generator
 
 That means:
@@ -23,7 +23,7 @@ That means:
 
 Requirements:
 
-- Node.js
+- Node.js 24 — the version pinned in `.nvmrc` and used by CI. Node 22.13+ also satisfies the dev dependencies; anything older does not. With `nvm` installed, `nvm use` picks up `.nvmrc` automatically.
 
 Install dependencies:
 
@@ -242,6 +242,7 @@ not trustworthy signal.
 2. In the repo on GitHub: **Settings → Actions → Runners → New self-hosted runner**, choose macOS, and follow GitHub's generated `./config.sh` command. When prompted for labels, add `emc-local` (the workflow targets `[self-hosted, emc-local]` specifically, so it won't accidentally pick up jobs from other repos' runners of the same name).
 3. Start the runner **interactively** (`./run.sh` in a Terminal you leave open, or as a `launchd` **LaunchAgent** under your logged-in user — not a system-level LaunchDaemon). VPN mode launches a real, visible Chrome window; a runner with no GUI session has no display for it to open into.
 4. Leave that Terminal/session running (or the LaunchAgent active) so the runner is online when the schedule fires each Tuesday. If it's offline, the `vpn` job just stays queued — it does not fail the workflow, and the `non-vpn` job is unaffected either way.
+5. Keep the runner binary current (self-hosted runners self-update by default). The workflow uses actions that run on the Node 24 action runtime, which needs runner **v2.327.1 or newer**; an older, auto-update-disabled runner will fail the `vpn` job at the `actions/checkout` step.
 
 To test the setup without waiting for Tuesday: **Actions tab → E2E Consent Validation (Weekly) → Run workflow**.
 

@@ -132,6 +132,65 @@ const CASES = [
     preference: 'accept_all',
     acceptResync: true,
   },
+  // marriott.com — the FULL preference matrix, not just reject_all. Every mode and every
+  // CCPA combination has to work on this host; treating one of them as the supported path
+  // and the rest as optional is what let this site stay broken across eight iterations.
+  //
+  // Each case also clicks the site's own logo, which on this Next.js SPA is a pushState
+  // route change with no document load. That is the user's reported trigger: "if I click on
+  // the marriott logo, it shows up again and never takes action, making the user select the
+  // option manually on the open modal". Two things are asserted after it: the extension must
+  // not re-open anything (the choice is already recorded), and it must never leave a
+  // preference center on screen for the user to deal with by hand.
+  ...[
+    {
+      label: 'reject_all',
+      preference: 'reject_all',
+      prefs: { functional: false, analytics: false, advertising: false, ccpaDoNotSell: true, uncategorized: 'reject' },
+      expectedGroups: { 1: true, 3: false, 4: false, 6: false },
+    },
+    {
+      label: 'accept_all',
+      preference: 'accept_all',
+      prefs: { functional: true, analytics: true, advertising: true, ccpaDoNotSell: false, uncategorized: 'accept' },
+      expectedGroups: { 1: true, 3: true, 4: true, 6: true },
+    },
+    {
+      // The hybrid: accept everything EXCEPT the sale/share of personal data. On marriott.com
+      // there is no "_BG" opt-out group, so this has to land on category 4
+      // ("Advertising, Sale, and Share Cookies") instead.
+      label: 'accept_all + CCPA do-not-sell',
+      preference: 'accept_all',
+      prefs: { functional: true, analytics: true, advertising: true, ccpaDoNotSell: true, uncategorized: 'accept' },
+      expectedGroups: { 1: true, 3: true, 4: false, 6: true },
+    },
+    {
+      label: 'custom (functional on, analytics/advertising off)',
+      preference: 'custom',
+      prefs: { functional: true, analytics: false, advertising: false, ccpaDoNotSell: true, uncategorized: 'reject' },
+      expectedGroups: { 1: true, 3: true, 4: false, 6: false },
+    },
+  ].map((mode) => ({
+    name: `marriott.com ${mode.label} — applied once, nothing re-opened, nothing left open`,
+    site: 'www.marriott.com',
+    fixtureFile: 'marriott-onetrust.html',
+    marriottModes: true,
+    preference: mode.preference,
+    prefsPayload: {
+      globalPreference: mode.preference,
+      onboardingComplete: true,
+      showBadgeCount: true,
+      categoryPreferences: mode.prefs,
+      milestonesShown: [],
+    },
+    expectedFinalGroups: mode.expectedGroups,
+    hostUrl: 'https://www.marriott.com/default.mi',
+    navigateUrls: [
+      'https://www.marriott.com/default.mi',
+      'https://www.marriott.com/reservation/rateListMenu.mi',
+      'https://www.marriott.com/search/default.mi',
+    ],
+  })),
 ];
 
 function prepareExtensionLaunchDir(extDir) {
@@ -178,8 +237,8 @@ async function findExtensionServiceWorker(browser, timeoutMs = 8000) {
   return sw ?? null;
 }
 
-async function writePreferences(sw, preference = 'reject_all') {
-  const payload = preference === 'accept_all'
+async function writePreferences(sw, preference = 'reject_all', explicitPayload = null) {
+  const payload = explicitPayload ? explicitPayload : preference === 'accept_all'
     ? {
       globalPreference: 'accept_all',
       onboardingComplete: true,
@@ -218,7 +277,7 @@ async function runCase(testCase) {
   try {
     const sw = await findExtensionServiceWorker(browser);
     if (!sw) throw new Error('extension service worker never appeared');
-    await writePreferences(sw, testCase.preference ?? 'reject_all');
+    await writePreferences(sw, testCase.preference ?? 'reject_all', testCase.prefsPayload ?? null);
 
     const fixtureContent = fs.readFileSync(path.join(FIXTURES_DIR, testCase.fixtureFile), 'utf8');
     const page = await browser.newPage();
@@ -242,6 +301,68 @@ async function runCase(testCase) {
     }
 
     await page.goto(testCase.hostUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+
+    if (testCase.marriottModes) {
+      await page.waitForTimeout(10000);
+      for (const url of testCase.navigateUrls.slice(1)) {
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        await page.waitForTimeout(6000);
+      }
+      // The reported trigger: a pushState route change, not a document load.
+      await page.click('#site-logo').catch(() => {});
+      await page.waitForTimeout(8000);
+
+      const st = await page.evaluate(() => window.__fixtureState);
+      const activity = await readRecentActivity(sw);
+      const reports = activity.filter((e) => (e.site === testCase.site || e.site === testCase.site.replace(/^www\./, '')));
+      const groups = Object.fromEntries(
+        decodeURIComponent(st.cookie?.match(/groups=([^&]*)/)?.[1] ?? '')
+          .split(',').filter(Boolean)
+          .map((entry) => { const [k, v] = entry.split(':'); return [k, v === '1']; })
+      );
+      const groupsMatch = Object.entries(testCase.expectedFinalGroups)
+        .every(([k, v]) => groups[k] === v);
+
+      // 1. The preference must actually be applied. This is the part that must hold for
+      //    EVERY mode, not just the one that happened to be exercised before.
+      if (!groupsMatch) {
+        return {
+          name: testCase.name,
+          ok: false,
+          detail: `final groups ${JSON.stringify(groups)} != expected ${JSON.stringify(testCase.expectedFinalGroups)} (toggles ${st.toggles.join(',')}, ${st.saveCount} save(s), ${reports.length} action(s))`,
+        };
+      }
+      // 2. Nothing may be left on screen. Opening a modal and then walking away is worse
+      //    than never opening it: it hands the user manual work the extension exists to do.
+      if (st.pcVisible) {
+        return {
+          name: testCase.name,
+          ok: false,
+          detail: `left the preference center OPEN after ${st.pcOpenCount} open(s) — the user has to dismiss it by hand (opens on view(s) ${st.openViews.join(', ')}, ${st.spaNavs} SPA nav(s))`,
+        };
+      }
+      // 3. Once recorded, later page views and SPA route changes must not re-open it.
+      const lateOpens = (st.openViews ?? []).filter((view) => view > 1);
+      if (lateOpens.length) {
+        return {
+          name: testCase.name,
+          ok: false,
+          detail: `re-opened on page view(s) ${lateOpens.join(', ')} (${st.pcOpenCount} opens, ${st.saveCount} saves, ${reports.length} actions) — the choice was already recorded`,
+        };
+      }
+      if (reports.length > 1) {
+        return {
+          name: testCase.name,
+          ok: false,
+          detail: `${reports.length} actions across ${st.pageViews} page views + ${st.spaNavs} SPA nav(s) — re-consuming an already-saved choice`,
+        };
+      }
+      return {
+        name: testCase.name,
+        ok: true,
+        detail: `groups ${JSON.stringify(groups)}; opens confined to view(s) ${st.openViews.join(', ') || 'none'} (${st.pcOpenCount} total), ${st.saveCount} save(s), ${reports.length} action(s), ${st.spaNavs} SPA nav(s), nothing left open`,
+      };
+    }
 
     if (testCase.acceptResync) {
       // Watch for a while: this loop is driven purely by reloads, so the only signal is
@@ -301,11 +422,15 @@ async function runCase(testCase) {
       const activity = await readRecentActivity(sw);
       const reports = activity.filter((e) => (e.site === testCase.site || e.site === testCase.site.replace(/^www\./, '')));
 
-      if (st.saveCount < 1) {
+      // The requirement is that the opt-out is APPLIED, not that a panel was opened to do
+      // it. Applying silently through OneTrust's API (no visible modal at all) is the
+      // better outcome, so this asserts the recorded consent, not the mechanism.
+      const optedOut = /OSSTA_BG:0/.test(decodeURIComponent(st.cookie ?? ''));
+      if (!optedOut) {
         return {
           name: testCase.name,
           ok: false,
-          detail: `never applied the opt-out at all across ${st.pageViews} page views (pcOpens=${st.pcOpenCount}) — the first page view must still act`,
+          detail: `never applied the opt-out across ${st.pageViews} page views — cookie ${st.cookie} (pcOpens=${st.pcOpenCount}, saves=${st.saveCount})`,
         };
       }
       const lateOpens = (st.openViews ?? []).filter((view) => view > 1);

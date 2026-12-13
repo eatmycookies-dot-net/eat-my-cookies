@@ -366,25 +366,179 @@ describe('main.js — guardian main-world-only guards', () => {
       expect(src, file).toContain("if (typeof prefs?.ccpaDoNotSell !== 'boolean') return false;");
       // Cookie evidence alone is never enough — the live controls must agree too.
       expect(src, file).toContain('oneTrustConsentGroupsStrictMatch(expectedGroups)');
-      expect(src, file).toContain('oneTrustExpectationIsDecisive(expectedGroups, prefs)');
+      expect(src, file).toContain('oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)');
     }
   });
 
-  it('never concludes "already handled" from a partially hydrated OneTrust preference center', () => {
-    // The first version of the skip above regressed `CNBC (Accept + CCPA Opt-Out)` in 1 run
-    // of 3: categories are discovered from the DOM, so before ot-group-id-OSSTA_BG existed
-    // the incidental numeric groups (1, 4, 6, 7) matched the cookie on their own and the
-    // flow was skipped with the sale opt-out still ON. Timing fixes only move that race —
-    // the rule has to be about evidence: a recognised category must be among what we
-    // verified, and when the user wants the sale opt-out either a "_BG" group is part of it
-    // or the cookie proves this site has no "_BG" group to get wrong.
+  it('never mistakes a site default for a recorded choice, or an always-active row for a preference', () => {
+    // Two rules, both replacing an earlier one that required a `C000x` or `_BG` group id.
+    // That id rule came from an inference — that cnbc.com's incidental numeric groups
+    // (1, 4, 6, 7) appeared as DOM rows — which direct measurement on 2026-09-07
+    // DISPROVED: cnbc.com's only [data-optanongroupid] rows are OSSTA_BG and OOF. The
+    // numeric groups exist solely in the cookie. The id rule was therefore protecting the
+    // right site for the wrong reason, and it silently excluded marriott.com, whose real
+    // categories are numbered 1/3/4/6 and identified only by their labels.
+    //
+    // Rule 1 — a site default is not a decision. Measured with the extension DISABLED:
+    // a fresh cnbc.com visit already ships groups=OSSTA_BG:1,... with interactionCount=0
+    // and no OptanonAlertBoxClosed, which a plain group comparison cannot tell apart from
+    // a saved choice. marriott.com's settled cookie carries interactionCount=1.
+    //
+    // Rule 2 — an always-active row carries no preference. cnbc.com renders an
+    // "Opt-Out Form / Always Active" (OOF) row next to the real opt-out, so a partly
+    // rendered center can expose nothing but rows whose state is fixed regardless of what
+    // the user chose. Matching those proves nothing.
     for (const file of ['content/dom-handler.js', 'content/cmp-api-handler.js']) {
       const src = readSource(file);
-      expect(src, file).toContain('function oneTrustExpectationIsDecisive(expectedGroups, prefs)');
-      expect(src, file).toContain('if (!ids.some((id) => /^C\\d{4}$/.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) return false;');
+      expect(src, file).toContain('function oneTrustInteractionRecorded()');
+      expect(src, file).toContain("match(/interactionCount=(\\d+)/)");
+      expect(src, file).toContain('if (!oneTrustInteractionRecorded()) return false;');
+      expect(src, file).toContain('if (!preferenceCarryingIds.length) return false;');
+
+      // Preference-sensitivity is derived from desiredOneTrustEntryState itself rather than
+      // by re-matching ids or label text, so the two can never drift apart. `uncategorized`
+      // is deliberately NOT flipped: an entry that only fell through to that catch-all must
+      // read as carrying no preference.
+      expect(src, file).toContain('function oneTrustEntryCarriesUserPreference(entry, prefs)');
+      expect(src, file).toContain('functional: !prefs.functional,');
+      expect(src, file).toContain('ccpaDoNotSell: !prefs.ccpaDoNotSell,');
+      expect(src, file).not.toContain('uncategorized: !prefs.uncategorized');
+      expect(src, file).toContain('return asIs !== null && inverted !== null && asIs !== inverted;');
+
+      // The sale-opt-out protection stays: either a "_BG" group was verified, or the cookie
+      // proves the site has none (marriott.com expresses it as an ordinary ad category).
       expect(src, file).toContain('if (ids.some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id))) return true;');
       expect(src, file).toContain('!Object.keys(recorded).some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id))');
     }
+  });
+
+  it('never leaves a OneTrust preference center it opened itself on screen', () => {
+    // Reported live on marriott.com: "it shows up again and never takes action, making the
+    // user select the option manually on the open modal and then showing up again and again
+    // and again, each of them requiring user action." Every failure path below
+    // openOneTrustPreferenceCenter() used to `return false` with the panel still open — so a
+    // flow that could not finish handed the user manual work the extension exists to remove.
+    // Strictly worse than never opening it.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain('async function abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface)');
+    // Only ever closes a surface THIS run opened. A real banner the site put up on its own
+    // must stay visible — the user still needs to see it.
+    expect(src).toContain('if (!openingHiddenSurface) return false;');
+    // Both the "never became actionable" bail and a failed commit must clean up, on the
+    // reject path and the accept path alike.
+    expect(src).toContain('return abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface);');
+    expect(
+      src.split('return abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface);').length - 1,
+    ).toBeGreaterThanOrEqual(4);
+  });
+
+  it('applies accept_all on OneTrust sites that never show a banner', () => {
+    // marriott.com exposes no #onetrust-banner-sdk at all — the only consent affordance is a
+    // permanent footer opener. shouldUseOneTrustPrivacyCenterAccept() bailed out for any
+    // ccpaDoNotSell===false preference, and the simple accept branch then bailed too on "no
+    // visible actionable surface", so plain accept_all did literally nothing there. Measured
+    // with the full preference matrix on 2026-09-07: 0 saves, 0 actions, cookie untouched,
+    // while reject_all/custom/accept+CCPA all worked — which is exactly why running only one
+    // mode kept hiding it. The early-out now requires something actually being on screen.
+    for (const file of ['content/dom-handler.js', 'content/cmp-api-handler.js']) {
+      const src = readSource(file);
+      expect(src, file).toContain(
+        "if (prefs?.ccpaDoNotSell === false && hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) {",
+      );
+      expect(src, file).not.toContain("if (prefs?.ccpaDoNotSell === false) return false;");
+    }
+  });
+
+  it('falls back to OneTrust.AllowAll on builds that have no Accept()', () => {
+    // marriott.com's OneTrust build (202411.2.0) exposes AllowAll and no Accept at all, so
+    // every Accept-only call there was a silent no-op. Additive: sites that do have Accept
+    // keep using it and are unaffected.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain("if (typeof window.OneTrust?.AllowAll === 'function') {");
+    expect(src).toContain('window.OneTrust.AllowAll();');
+    // The fallback must come AFTER Accept, never instead of it.
+    expect(src.indexOf("typeof window.OneTrust?.Accept === 'function'"))
+      .toBeLessThan(src.indexOf("typeof window.OneTrust?.AllowAll === 'function'"));
+  });
+
+  it('applies the user\'s real per-category profile, never a bulk approximation of it', () => {
+    // THE marriott.com root cause, found only by running the real OneTrust SDK locally
+    // (tests/marriott-onetrust-modes.js) instead of a hand-written stub. The silent resync
+    // applied consent with a bulk RejectAll()/Accept(), which can express exactly two
+    // states: everything off, everything on. For anything in between it wrote a state the
+    // user never chose — and because the next page then compares recorded groups against
+    // what was actually wanted, it saw a mismatch and re-applied, on every page, forever.
+    //
+    // Measured against the real SDK and Marriott's real domain config:
+    //   accept_all + CCPA opt-out   wanted 3:1,4:0,6:1  ->  bulk wrote 3:0,4:0,6:0,
+    //                               interactionCount climbing 1 -> 2 -> 3 across three pages
+    //   custom                      skipped outright, so nothing was ever applied
+    // Both now land exactly, on the first page, and stay put.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain('function applyOneTrustExpectedGroupsViaApi(prefs)');
+    expect(src).toContain("window.OneTrust.UpdateConsent('Category', `${id}:${desired ? 1 : 0}`);");
+    // Per-category is attempted FIRST; the bulk call is only ever a fallback.
+    expect(src.indexOf('if (applyOneTrustExpectedGroupsViaApi(_prefs)) {'))
+      .toBeLessThan(src.indexOf("if (uniform === 'off') {"));
+  });
+
+  it('only substitutes a bulk OneTrust call when it says exactly the same thing', () => {
+    // The fallback must not approximate. "Everything off" and "everything on" are the only
+    // two preferences a bulk call expresses exactly; a custom profile or
+    // accept-all-except-the-sale-opt-out is neither. Critically, when the category controls
+    // are not readable yet, the resync must NOT burn its one attempt on a bulk write — that
+    // is what left `accept_all + CCPA opt-out` recorded as all-off on the first page.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain('function oneTrustUniformBulkState(prefs)');
+    expect(src).toContain("if (!prefs.functional && !prefs.analytics && !prefs.advertising && prefs.ccpaDoNotSell !== false) return 'off';");
+    expect(src).toContain("if (prefs.functional && prefs.analytics && prefs.advertising && prefs.ccpaDoNotSell === false) return 'on';");
+    expect(src).toContain('return null;');
+    expect(src).toContain('if (!uniform) return;');
+    // The latch is set only once something is actually applied, never before.
+    const syncBody = src.slice(src.indexOf('function syncOneTrustConsent()'));
+    expect(syncBody.indexOf('if (!uniform) return;'))
+      .toBeLessThan(syncBody.indexOf("if (uniform === 'off') {"));
+  });
+
+  it('resyncs a profile once per host per session, not once per page view', () => {
+    // A group the site never records in groups= (CCPA "_BG" opt-outs) makes the
+    // "already satisfied" check permanently false, so a page-scoped latch alone let the
+    // resync re-apply — and, once it started reporting, re-count — on every navigation.
+    // That is precisely the "re-consuming on navigation instead of saving once" failure.
+    // Keyed by host AND profile, so changing the preference correctly applies again.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain('function oneTrustResyncProfileKey(prefs)');
+    expect(src).toContain('return `__emc_ot_resync__:${window.location.hostname}:${profile}`;');
+    expect(src).toContain('if (oneTrustResyncAlreadyAppliedForProfile(_prefs)) return;');
+    expect(src).toContain('markOneTrustResyncAppliedForProfile(_prefs);');
+  });
+
+  it('retries the OneTrust resync until the SDK has actually rendered its controls', () => {
+    // The fixed 120/400/1200/2500ms ladder can expire before OneTrust renders, in which case
+    // the preference was simply never applied on that page. Observed on the real SDK:
+    // `custom` applied on page 1 in some runs and only on page 2 in others, purely on
+    // timing, because custom additionally waits for the ISOLATED world to send prefs.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain('function startOneTrustResyncWatch(timeoutMs = 12000)');
+    // Bounded, and stops as soon as it is moot.
+    expect(src).toContain('if (_handled || _proactiveSynced || Date.now() > deadline) {');
+    expect(src).toContain('clearInterval(_resyncWatchTimer);');
+  });
+
+  it('never reports a silent resync while a consent prompt is still on screen', () => {
+    // The resync reports so the popup counter reflects real consent work. But its
+    // visibility pre-flight runs BEFORE the writes, and a banner can render in between —
+    // claiming success with a prompt still up would conflate "consent recorded" with "the
+    // user can see the page", which this codebase keeps deliberately separate.
+    const src = readSource('content/cmp-api-handler.js');
+    expect(src).toContain('if (hasVisibleSelector(ONETRUST_VISIBLE_SELECTORS)) return true;');
+    expect(src).toContain("const ONETRUST_RESYNC_METHOD = 'cmp_api:OneTrust:resync';");
+    // Reported by the ISOLATED world, scoped to this one method.
+    const main = readSource('content/main.js');
+    expect(main).toContain("if (String(event?.detail?.method ?? '') !== 'cmp_api:OneTrust:resync') return;");
+    // Must NOT credit the page as handled: on a reload-on-save host the site's own reload
+    // can follow any consent write, and the pre-handle/flush mechanism owns that case.
+    expect(main).not.toContain('markHandledForCurrentPage(signature);');
   });
 
   it('does not silently resync OneTrust consent that already matches (kpmg.com reload-forever)', () => {
@@ -399,7 +553,7 @@ describe('main.js — guardian main-world-only guards', () => {
     const src = readSource('content/cmp-api-handler.js');
     const syncIdx = src.indexOf('function syncOneTrustConsent()');
     expect(syncIdx).toBeGreaterThan(-1);
-    const body = src.slice(syncIdx, syncIdx + 1600);
+    const body = src.slice(syncIdx, syncIdx + 4000);
     expect(body).toContain('if (oneTrustConsentAlreadySatisfied(_prefs)) return;');
     // The guard must run BEFORE the once-per-page latch, or a skipped page would still
     // burn the latch and the real preference change would never be applied.
@@ -1395,7 +1549,10 @@ describe('cmp-api-handler.js — guardian sourcepoint api path', () => {
     expect(source).toContain('const forcePrivacyCenterReject = shouldUseOneTrustPrivacyCenterReject(host);');
     expect(source).toContain('const preferPreferenceCenterPersistence = settingsVisible ||');
     expect(source).toContain('handleOneTrustPrivacyCenterAccept');
-    expect(source).toContain('return commitOneTrustPreferenceProfile(prefs, method, window.location.hostname, scrollPosition);');
+    // The accept path commits the same preference profile as reject, but its result is now
+    // inspected rather than returned blind, so a failed commit can close the panel it opened
+    // instead of leaving it on screen (see the marriott.com "never takes action" report).
+    expect(source).toContain('const committed = await commitOneTrustPreferenceProfile(prefs, method, host, scrollPosition);');
   });
 
   it('uses Shopify privacyBanner and customerPrivacy APIs before falling back to DOM work', () => {

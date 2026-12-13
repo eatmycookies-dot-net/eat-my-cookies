@@ -910,6 +910,24 @@ document.addEventListener('__emc_handled__', (event) => {
   });
 });
 
+// The MAIN world's silent OneTrust resync applies the user's per-category profile without
+// any banner ever being shown, so it never flows through waitForMainWorldResult()'s window
+// and used to be reported nowhere at all. Scoped to that one method: everything else keeps
+// its existing reporting path untouched. Reported at most once per page load, and the
+// resync itself only applies when the recorded consent does NOT already match, so a settled
+// site emits nothing on later visits.
+let oneTrustResyncReported = false;
+document.addEventListener('__emc_handled__', (event) => {
+  if (String(event?.detail?.method ?? '') !== 'cmp_api:OneTrust:resync') return;
+  if (oneTrustResyncReported) return;
+  oneTrustResyncReported = true;
+  // Deliberately does NOT mark the page handled. On a reload-on-save host any consent
+  // write can trigger the site's own reload, and crediting the page before that reload is
+  // exactly what the pre-handle/flush mechanism exists to avoid. Reporting is enough:
+  // convergence is already handled by oneTrustConsentAlreadySatisfied() on the next load.
+  void reportAction('cmp_api:OneTrust:resync', document.documentElement.dataset.emcPref ?? 'reject_all');
+});
+
 document.addEventListener('__emc_pre_handle__', (event) => {
   const detail = event?.detail ?? {};
   const signature = currentRunSignature ?? document.documentElement.dataset.emcRunSignature ?? document.documentElement.dataset.emcPref ?? '';

@@ -1017,9 +1017,20 @@ function shouldUseOneTrustPrivacyCenterOptOut(prefs) {
     isOneTrustPrivacyChoicesCcpaFlow();
 }
 
+// A full accept normally just clicks whatever is on screen — but on marriott.com nothing
+// ever IS on screen (no #onetrust-banner-sdk element exists at all; the only consent
+// affordance is a permanent footer opener). The early-out below therefore used to leave
+// plain accept_all doing literally nothing on that host: this returned false, and the
+// simple accept branch then bailed on "no visible actionable surface" too. Measured with
+// the full preference matrix on 2026-09-07: 0 saves, 0 actions, cookie untouched.
+//
+// So the early-out now applies only when there is genuinely something to click. With
+// nothing visible, the preference center is the only way to apply the choice at all.
 function shouldUseOneTrustPrivacyCenterAccept(prefs, host = location.hostname) {
   if (ONETRUST_PRIVACY_CENTER_ACCEPT_HOSTS.has(host)) return true;
-  if (prefs?.ccpaDoNotSell === false) return false;
+  if (prefs?.ccpaDoNotSell === false && hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) {
+    return false;
+  }
   return hasVisibleOneTrustPrivacyChoicesEntry() || oneTrustCategoryToggles().length > 0;
 }
 
@@ -3610,11 +3621,77 @@ function expectedOneTrustConsentGroupsForPrefs(prefs) {
 //      verified, or the recorded cookie has no "_BG" group at all — i.e. this site has no
 //      sale opt-out to get wrong. Anything else means the decisive control exists but we
 //      cannot currently see it.
-function oneTrustExpectationIsDecisive(expectedGroups, prefs) {
+// Has a real consent decision actually been recorded on this site yet?
+//
+// Measured 2026-09-07 with the extension disabled, so this is the SITE's own behaviour:
+//   www.cnbc.com, fresh visit  -> groups=OSSTA_BG:1,... interactionCount=0,
+//                                 OptanonAlertBoxClosed absent, IsAlertBoxClosed() false,
+//                                 banner visible 1280x173, toggle opted IN
+//   www.marriott.com, settled -> groups=1:1,3:0,4:0,6:0  interactionCount=1,
+//                                 OptanonAlertBoxClosed set, IsAlertBoxClosedAndValid() true
+//
+// So OneTrust itself distinguishes "this is just the site default, nobody has chosen"
+// from "a choice is on record" — and a site default can otherwise look exactly like a
+// saved choice to a plain group comparison. Without this, an early check on a fresh
+// cnbc.com visit could match the default cookie and skip the flow entirely, leaving the
+// user opted in. `OptanonAlertBoxClosed` is accepted as a fallback because
+// ensureOneTrustChoiceRecorded() only ever writes it once a save is confirmed.
+function oneTrustInteractionRecorded() {
+  const cookies = document.cookie || '';
+  const raw = cookies
+    .split('; ')
+    .find((part) => part.startsWith('OptanonConsent='))
+    ?.slice('OptanonConsent='.length);
+  if (!raw) return false;
+  try {
+    const count = Number(decodeURIComponent(raw).match(/interactionCount=(\d+)/)?.[1] ?? '0');
+    if (Number.isFinite(count) && count >= 1) return true;
+  } catch (_) {}
+  return /(?:^|;\s*)OptanonAlertBoxClosed=/.test(cookies);
+}
+
+// Does this category actually encode one of the user's choices, or is its state fixed
+// regardless of what they picked?
+//
+// Answered by asking desiredOneTrustEntryState() itself rather than by re-matching ids or
+// label text: flip the four category preferences and see whether the answer changes. That
+// keeps a single source of truth (the regexes and id branches live in one place and can't
+// drift), and it correctly excludes both "Strictly Necessary"/"Always Active" rows and the
+// `uncategorized` catch-all — `uncategorized` is deliberately NOT flipped, so an entry that
+// only fell through to it reads as carrying no preference.
+//
+// This replaces an earlier rule that required a `C000x` or `_BG` id. That rule was written
+// from an inference which direct measurement later disproved, and it silently excluded
+// marriott.com, whose categories are real but numbered `1`/`3`/`4`/`6` and identified only
+// by their labels ("Functional Cookies", "Analytics Cookies", "Advertising, Sale, and
+// Share Cookies").
+function oneTrustEntryCarriesUserPreference(entry, prefs) {
+  const flipped = {
+    ...prefs,
+    functional: !prefs.functional,
+    analytics: !prefs.analytics,
+    advertising: !prefs.advertising,
+    ccpaDoNotSell: !prefs.ccpaDoNotSell,
+  };
+  const asIs = desiredOneTrustEntryState(entry, prefs);
+  const inverted = desiredOneTrustEntryState(entry, flipped);
+  return asIs !== null && inverted !== null && asIs !== inverted;
+}
+
+function oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds) {
   const ids = Object.keys(expectedGroups);
   if (!ids.length) return false;
-  if (!ids.some((id) => /^C\d{4}$/.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) return false;
+  // A site default is not a decision. See oneTrustInteractionRecorded().
+  if (!oneTrustInteractionRecorded()) return false;
+  // At least one category we verified has to actually encode a user choice. A preference
+  // center that has only partly rendered can otherwise expose nothing but always-active
+  // rows (measured on cnbc.com: an "Opt-Out Form"/"Always Active" row appears alongside
+  // the real opt-out), and matching those proves nothing about the user's preference.
+  if (!preferenceCarryingIds.length) return false;
   if (prefs.ccpaDoNotSell === false) return true;
+  // The user wants the sale opt-out: either we verified a "_BG" group, or the recorded
+  // cookie has none at all (this site has no sale opt-out to get wrong — marriott.com
+  // expresses it inside an ordinary advertising category instead).
   if (ids.some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id))) return true;
   const recorded = readOneTrustConsentGroups();
   return Boolean(recorded) && !Object.keys(recorded).some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id));
@@ -3629,13 +3706,15 @@ function oneTrustConsentAlreadySatisfied(prefs) {
   if (hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) return false;
 
   const expectedGroups = {};
+  const preferenceCarryingIds = [];
   for (const entry of oneTrustCategoryToggles()) {
     const desired = desiredOneTrustEntryState(entry, prefs);
     if (desired === null) continue;
     expectedGroups[entry.id] = desired;
+    if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(entry.id);
     if (Boolean(entry.toggle?.checked) !== desired) return false;
   }
-  if (!oneTrustExpectationIsDecisive(expectedGroups, prefs)) return false;
+  if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
 
   return oneTrustConsentGroupsStrictMatch(expectedGroups);
 }

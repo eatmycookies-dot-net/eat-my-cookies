@@ -8,6 +8,8 @@
   const EXPLICIT_ONETRUST_CONTROL_HOSTS = new Set(['www.bbc.com']);
   const ONETRUST_CCPA_TEXT_RE = /\b(do not sell|do not share|sale of personal data|share of personal data)\b/i;
   const ONETRUST_CCPA_GROUP_ID_RE = /^[A-Z]+_BG$/;
+  // Distinct method name so the ISOLATED world can report ONLY this path (see main.js).
+  const ONETRUST_RESYNC_METHOD = 'cmp_api:OneTrust:resync';
   // CNBC exposes a visible top-level OneTrust banner that reloads on save.
   // NBC News does not consistently expose the same surface, and forcing this
   // path there can route users away from the homepage on reject.
@@ -1465,15 +1467,142 @@
   // exists, so changing the extension preference between visits would have no effect
   // until the cookie expires. This runs once per page load, after confirming a cached
   // OptanonConsent cookie is present and no modal is currently showing.
+  // Apply the user's ACTUAL per-category profile through OneTrust's own API.
+  //
+  // The silent resync used to apply consent with a bulk RejectAll() / Accept(), which can
+  // only ever express "everything off" or "everything on". For any preference in between,
+  // it wrote the WRONG state — and because the next page load then compares the recorded
+  // groups against what we actually want, it saw a mismatch and synced again, and again,
+  // on every single page, forever. Reproduced locally against the REAL OneTrust SDK and
+  // marriott.com's real domain config (see tests/fixtures/marriott-live/):
+  //
+  //   accept_all + CCPA opt-out  wanted 3:1,4:0,6:1  ->  bulk RejectAll wrote 3:0,4:0,6:0
+  //                              interactionCount climbed 1 -> 2 -> 3 across three pages
+  //                              and would never have stopped
+  //   custom                     was skipped entirely, so nothing was ever applied
+  //
+  // That is the "continues to dismiss modals multiple times / never takes action" report:
+  // the two uniform modes (reject_all, accept_all) converged and looked fine, while every
+  // mixed preference re-applied itself on every page for the life of the browsing session.
+  function applyOneTrustExpectedGroupsViaApi(prefs) {
+    if (typeof window.OneTrust?.UpdateConsent !== 'function') return false;
+    const expectedGroups = expectedOneTrustConsentGroupsForPrefs(prefs);
+    const entries = Object.entries(expectedGroups);
+    if (!entries.length) return false;
+    let applied = false;
+    for (const [id, desired] of entries) {
+      try {
+        window.OneTrust.UpdateConsent('Category', `${id}:${desired ? 1 : 0}`);
+        applied = true;
+      } catch (_) {}
+    }
+    if (!applied) return false;
+    ensureOneTrustChoiceRecorded();
+    // Announce it. Until now this path applied consent and told nobody, so the popup's
+    // counter never moved on a site handled this way even though real consent work had
+    // happened.
+    //
+    // Re-check visibility first. The pre-flight check above ran before the writes, and a
+    // banner can render in between — reporting a success while a prompt is still on screen
+    // would be a false claim, and this codebase treats "consent recorded" and "the user can
+    // see the page" as separate facts on purpose. If something did appear, stay silent and
+    // let the normal banner flow own both the dismissal and the report.
+    //
+    // Deliberately does NOT set `_handled`: a real banner still deserves handling.
+    if (hasVisibleSelector(ONETRUST_VISIBLE_SELECTORS)) return true;
+    document.dispatchEvent(new CustomEvent('__emc_handled__', {
+      detail: { method: ONETRUST_RESYNC_METHOD },
+    }));
+    return true;
+  }
+
+  // The silent resync only gets a handful of chances (the fixed 120/400/1200/2500ms ladder
+  // below), and on a slow load every one of them can fire before OneTrust has rendered its
+  // category controls — in which case the user's preference is simply never applied on that
+  // page. Measured on the local marriott.com reproduction: `custom` applied on page 1 in
+  // some runs and only on page 2 in others, purely on timing, because `custom` also has to
+  // wait for the ISOLATED world to send prefs (bootstrapPrefsFromDataset deliberately
+  // refuses to guess a custom profile from the dataset).
+  //
+  // A bounded poll removes the race without changing what the resync does: it stops the
+  // moment the sync applies, the page is handled, or the deadline passes, and
+  // syncOneTrustConsent() is itself idempotent (`_proactiveSynced`) and cheap when the
+  // recorded consent already matches.
+  let _resyncWatchTimer = null;
+  function startOneTrustResyncWatch(timeoutMs = 12000) {
+    if (_resyncWatchTimer) return;
+    const deadline = Date.now() + timeoutMs;
+    _resyncWatchTimer = setInterval(() => {
+      if (_handled || _proactiveSynced || Date.now() > deadline) {
+        clearInterval(_resyncWatchTimer);
+        _resyncWatchTimer = null;
+        return;
+      }
+      if (!_prefs?.globalPreference) return;
+      syncOneTrustConsent();
+    }, 400);
+  }
+
+  // `_proactiveSynced` only latches for ONE page load, which is correct for a site whose
+  // recorded consent we can afterwards verify — the next page simply sees a match and does
+  // nothing. But when a group we ask for is one the site never records in `groups=` (CCPA
+  // "_BG" opt-outs are the standing example), the match can never succeed, so the resync
+  // fired again on every single page view — re-applying, and now also re-reporting, exactly
+  // the "re-consuming on navigation instead of saving once" behaviour this whole effort is
+  // about. A session-scoped marker keyed by host AND profile bounds that honestly: applied
+  // once per profile, and a changed preference produces a new key and applies again.
+  function oneTrustResyncProfileKey(prefs) {
+    const profile = [
+      prefs.globalPreference ?? '',
+      Number(Boolean(prefs.functional)),
+      Number(Boolean(prefs.analytics)),
+      Number(Boolean(prefs.advertising)),
+      Number(Boolean(prefs.ccpaDoNotSell)),
+      prefs.uncategorized ?? '',
+    ].join('|');
+    return `__emc_ot_resync__:${window.location.hostname}:${profile}`;
+  }
+
+  function oneTrustResyncAlreadyAppliedForProfile(prefs) {
+    try {
+      return sessionStorage.getItem(oneTrustResyncProfileKey(prefs)) !== null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function markOneTrustResyncAppliedForProfile(prefs) {
+    try {
+      sessionStorage.setItem(oneTrustResyncProfileKey(prefs), String(Date.now()));
+    } catch (_) {}
+  }
+
+  // Is this preference something a bulk RejectAll()/Accept() can express EXACTLY?
+  // "Everything off" and "everything on" are the only two it can. Anything else — a custom
+  // profile, or accept-all-except-the-sale-opt-out — needs per-category writes, and
+  // approximating it with a bulk call writes a state the user did not choose AND can never
+  // match on the next page, which is what made this re-fire on every page view.
+  function oneTrustUniformBulkState(prefs) {
+    if (!prefs.functional && !prefs.analytics && !prefs.advertising && prefs.ccpaDoNotSell !== false) return 'off';
+    if (prefs.functional && prefs.analytics && prefs.advertising && prefs.ccpaDoNotSell === false) return 'on';
+    return null;
+  }
+
   function syncOneTrustConsent() {
     if (_handled || _proactiveSynced || !_prefs) return;
     if (userClickedRecently()) return;
     if (!hasCompleteCustomPrefs(_prefs)) return;
-    if (_prefs.globalPreference === 'custom') return;
     if (isBlockedForHost('OneTrust', _prefs.globalPreference)) return;
     if (typeof window.OneTrust?.RejectAll !== 'function') return;
     if (hasVisibleSelector(CMP_SELECTORS.OneTrust ?? [])) return;
-    if (!document.cookie.includes('OptanonConsent=')) return;
+    // Originally required an existing OptanonConsent cookie as a proxy for "the SDK has
+    // initialized". On a first visit to a site that never shows a banner that proxy is
+    // false, so the preference was not applied at all until the SECOND page — measured on
+    // the local marriott.com reproduction: page 1 kept the site's own all-on default and
+    // only page 2 applied the user's choice. Discoverable category controls are a direct
+    // signal of the same thing, so accept either. A visible surface still blocks this
+    // path entirely (checked above), so a real banner is never pre-empted.
+    if (!document.cookie.includes('OptanonConsent=') && !oneTrustCategoryEntries().length) return;
     // Nothing to sync when the cookie already says exactly what we'd write. Without this
     // the resync fired on EVERY page view of every OneTrust site, and on a host that
     // reloads as a side effect of any consent write (kpmg.com does) that silent write is
@@ -1481,11 +1610,35 @@
     // website keeps reloading forever". It never surfaced as an auto-disable because this
     // path deliberately reports nothing, so the loop-breaker never sees it.
     if (oneTrustConsentAlreadySatisfied(_prefs)) return;
+    // Already applied this exact profile on this host in this session — see
+    // oneTrustResyncProfileKey(). Without this, a group the site never records keeps the
+    // "already satisfied" check permanently false and the resync repeats on every page.
+    if (oneTrustResyncAlreadyAppliedForProfile(_prefs)) return;
+
+    // Per-category first — the only way to express the user's real profile.
+    if (applyOneTrustExpectedGroupsViaApi(_prefs)) {
+      _proactiveSynced = true;
+      markOneTrustResyncAppliedForProfile(_prefs);
+      return;
+    }
+
+    // The category controls aren't readable yet. A bulk call can only be substituted when
+    // it says EXACTLY the same thing as the user's preference; otherwise wait, and let
+    // startOneTrustResyncWatch() try again once OneTrust has rendered them. Deliberately
+    // does NOT latch `_proactiveSynced` here — burning the one attempt on a state we
+    // couldn't express is how `accept_all + CCPA opt-out` ended up writing all-off.
+    const uniform = oneTrustUniformBulkState(_prefs);
+    if (!uniform) return;
+
     _proactiveSynced = true;
-    if (_prefs.ccpaDoNotSell !== false) {
+    markOneTrustResyncAppliedForProfile(_prefs);
+    if (uniform === 'off') {
       window.OneTrust.RejectAll();
     } else if (typeof window.OneTrust?.Accept === 'function') {
       window.OneTrust.Accept();
+    } else if (typeof window.OneTrust?.AllowAll === 'function') {
+      // See applyOneTrustBulkStateViaApi: some builds ship AllowAll instead of Accept.
+      window.OneTrust.AllowAll();
     }
   }
 
@@ -1528,6 +1681,7 @@
     }
     tryHandlers();
     syncOneTrustConsent();
+    startOneTrustResyncWatch();
   }, { once: true });
 
   bootstrapPrefsFromDataset();
@@ -1555,6 +1709,7 @@
       }
       tryHandlers();
       syncOneTrustConsent();
+      startOneTrustResyncWatch();
     }, ms);
   }
 
@@ -2505,9 +2660,20 @@
       (isOneTrustPrivacyChoicesCcpaFlow() || hasAnyOneTrustPrivacyChoicesEntry());
   }
 
+  // A full accept normally just clicks whatever is on screen — but on marriott.com nothing
+  // ever IS on screen (no #onetrust-banner-sdk element exists at all; the only consent
+  // affordance is a permanent footer opener). The early-out below therefore used to leave
+  // plain accept_all doing literally nothing on that host: this returned false, and the
+  // simple accept branch then bailed on "no visible actionable surface" too. Measured with
+  // the full preference matrix on 2026-09-07: 0 saves, 0 actions, cookie untouched.
+  //
+  // So the early-out now applies only when there is genuinely something to click. With
+  // nothing visible, the preference center is the only way to apply the choice at all.
   function shouldUseOneTrustPrivacyCenterAccept(prefs, host = window.location.hostname) {
     if (ONETRUST_PRIVACY_CENTER_ACCEPT_HOSTS.has(host)) return true;
-    if (prefs?.ccpaDoNotSell === false) return false;
+    if (prefs?.ccpaDoNotSell === false && hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) {
+      return false;
+    }
     return hasAnyOneTrustPrivacyChoicesEntry();
   }
 
@@ -2539,6 +2705,34 @@
       typeof prefs.advertising === 'boolean' &&
       typeof prefs.ccpaDoNotSell === 'boolean' &&
       (prefs.uncategorized === 'accept' || prefs.uncategorized === 'reject');
+  }
+
+  // Never walk away from a surface we opened ourselves.
+  //
+  // Reported live on marriott.com: "it shows up again and never takes action, making the
+  // user select the option manually on the open modal and then showing up again and again".
+  // Every failure path below `openOneTrustPreferenceCenter` used to `return false` with the
+  // preference center still on screen — so a flow that could not finish (verification never
+  // satisfied, the per-URL attempt ceiling reached, the panel never becoming actionable)
+  // handed the user a modal to dismiss by hand. That is strictly worse than never having
+  // opened it: the extension exists to remove exactly that work.
+  //
+  // Only ever closes a surface THIS run opened (`openingHiddenSurface`), never one the site
+  // put up on its own — a real banner the user should still see must stay visible.
+  async function abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface) {
+    if (!openingHiddenSurface) return false;
+    try {
+      if (typeof window.OneTrust?.Close === 'function') window.OneTrust.Close();
+    } catch (_) {}
+    if (hasVisibleSelector(ONETRUST_PREFERENCE_CENTER_SELECTORS)) {
+      clickFirstVisible(['.onetrust-close-btn-handler', '.ot-close-icon', 'button[aria-label*="Close" i]']);
+    }
+    await delay(150);
+    if (hasVisibleSelector(ONETRUST_PREFERENCE_CENTER_SELECTORS)) {
+      await settleOneTrustAfterAction(host);
+    }
+    restoreScrollPosition(scrollPosition);
+    return false;
   }
 
   async function handleOneTrustPrivacyCenterReject(method = 'cmp_api:OneTrust', prefs = _prefs) {
@@ -2607,7 +2801,7 @@
     }
 
     if (!(await ensureOneTrustPreferenceCenterVisible(ONETRUST_PREFERENCE_CENTER_SELECTORS, 4000))) {
-      return false;
+      return abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface);
     }
 
     if (openingHiddenSurface) {
@@ -2623,7 +2817,11 @@
       return finalizeOneTrustHandled(method, 5000, host);
     }
 
-    return commitOneTrustPreferenceProfile(prefs, method, host, scrollPosition);
+    const committed = await commitOneTrustPreferenceProfile(prefs, method, host, scrollPosition);
+    if (!committed) {
+      return abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface);
+    }
+    return committed;
   }
 
   async function handleOneTrustPrivacyCenterAccept(method = 'cmp_api:OneTrust', prefs = _prefs) {
@@ -2637,11 +2835,12 @@
       return retryOneTrustHiddenSurfaceSilently(method, prefs);
     }
 
-    const { opened, scrollPosition } = openOneTrustPreferenceCenter(window.location.hostname, { settingsVisible });
+    const host = window.location.hostname;
+    const { opened, scrollPosition } = openOneTrustPreferenceCenter(host, { settingsVisible });
     if (!opened) return false;
 
     if (!(await ensureOneTrustPreferenceCenterVisible(ONETRUST_PREFERENCE_CENTER_SELECTORS, 4000))) {
-      return false;
+      return abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface);
     }
 
     if (openingHiddenSurface) {
@@ -2649,7 +2848,11 @@
       if (entries.length) _oneTrustHiddenSurfaceCategoryEntries = entries;
     }
 
-    return commitOneTrustPreferenceProfile(prefs, method, window.location.hostname, scrollPosition);
+    const committed = await commitOneTrustPreferenceProfile(prefs, method, host, scrollPosition);
+    if (!committed) {
+      return abandonOneTrustSurfaceWeOpened(host, scrollPosition, openingHiddenSurface);
+    }
+    return committed;
   }
 
   async function applyOneTrustPrivacyCenterState(checked) {
@@ -2680,6 +2883,13 @@
       if (checked) {
         if (typeof window.OneTrust?.Accept === 'function') {
           window.OneTrust.Accept();
+          return true;
+        }
+        // marriott.com's OneTrust build (202411.2.0) exposes AllowAll and has NO Accept at
+        // all, so an Accept-only call silently did nothing there. Additive fallback: sites
+        // that have Accept are completely unaffected.
+        if (typeof window.OneTrust?.AllowAll === 'function') {
+          window.OneTrust.AllowAll();
           return true;
         }
         return false;
@@ -3435,15 +3645,77 @@
   //    `CNBC (Accept + CCPA Opt-Out)` with ot-group-id-OSSTA_BG stuck at true. So every
   //    toggle that IS present must also already hold its desired state, and the
   //    expectation itself has to be decisive — see oneTrustExpectationIsDecisive().
-  function oneTrustExpectationIsDecisive(expectedGroups, prefs) {
+  // Has a real consent decision actually been recorded on this site yet?
+  //
+  // Measured 2026-09-07 with the extension disabled, so this is the SITE's own behaviour:
+  //   www.cnbc.com, fresh visit  -> groups=OSSTA_BG:1,... interactionCount=0,
+  //                                 OptanonAlertBoxClosed absent, IsAlertBoxClosed() false,
+  //                                 banner visible 1280x173, toggle opted IN
+  //   www.marriott.com, settled -> groups=1:1,3:0,4:0,6:0  interactionCount=1,
+  //                                 OptanonAlertBoxClosed set, IsAlertBoxClosedAndValid() true
+  //
+  // So OneTrust itself distinguishes "this is just the site default, nobody has chosen"
+  // from "a choice is on record" — and a site default can otherwise look exactly like a
+  // saved choice to a plain group comparison. Without this, an early check on a fresh
+  // cnbc.com visit could match the default cookie and skip the flow entirely, leaving the
+  // user opted in. `OptanonAlertBoxClosed` is accepted as a fallback because
+  // ensureOneTrustChoiceRecorded() only ever writes it once a save is confirmed.
+  function oneTrustInteractionRecorded() {
+    const cookies = document.cookie || '';
+    const raw = cookies
+      .split('; ')
+      .find((part) => part.startsWith('OptanonConsent='))
+      ?.slice('OptanonConsent='.length);
+    if (!raw) return false;
+    try {
+      const count = Number(decodeURIComponent(raw).match(/interactionCount=(\d+)/)?.[1] ?? '0');
+      if (Number.isFinite(count) && count >= 1) return true;
+    } catch (_) {}
+    return /(?:^|;\s*)OptanonAlertBoxClosed=/.test(cookies);
+  }
+
+  // Does this category actually encode one of the user's choices, or is its state fixed
+  // regardless of what they picked?
+  //
+  // Answered by asking desiredOneTrustEntryState() itself rather than by re-matching ids or
+  // label text: flip the four category preferences and see whether the answer changes. That
+  // keeps a single source of truth (the regexes and id branches live in one place and can't
+  // drift), and it correctly excludes both "Strictly Necessary"/"Always Active" rows and the
+  // `uncategorized` catch-all — `uncategorized` is deliberately NOT flipped, so an entry that
+  // only fell through to it reads as carrying no preference.
+  //
+  // This replaces an earlier rule that required a `C000x` or `_BG` id. That rule was written
+  // from an inference which direct measurement later disproved, and it silently excluded
+  // marriott.com, whose categories are real but numbered `1`/`3`/`4`/`6` and identified only
+  // by their labels ("Functional Cookies", "Analytics Cookies", "Advertising, Sale, and
+  // Share Cookies").
+  function oneTrustEntryCarriesUserPreference(entry, prefs) {
+    const flipped = {
+      ...prefs,
+      functional: !prefs.functional,
+      analytics: !prefs.analytics,
+      advertising: !prefs.advertising,
+      ccpaDoNotSell: !prefs.ccpaDoNotSell,
+    };
+    const asIs = desiredOneTrustEntryState(entry, prefs);
+    const inverted = desiredOneTrustEntryState(entry, flipped);
+    return asIs !== null && inverted !== null && asIs !== inverted;
+  }
+
+  function oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds) {
     const ids = Object.keys(expectedGroups);
     if (!ids.length) return false;
-    // Incidental numeric/uncategorized groups are never sufficient evidence on their own.
-    if (!ids.some((id) => /^C\d{4}$/.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) return false;
+    // A site default is not a decision. See oneTrustInteractionRecorded().
+    if (!oneTrustInteractionRecorded()) return false;
+    // At least one category we verified has to actually encode a user choice. A preference
+    // center that has only partly rendered can otherwise expose nothing but always-active
+    // rows (measured on cnbc.com: an "Opt-Out Form"/"Always Active" row appears alongside
+    // the real opt-out), and matching those proves nothing about the user's preference.
+    if (!preferenceCarryingIds.length) return false;
     if (prefs.ccpaDoNotSell === false) return true;
     // The user wants the sale opt-out: either we verified a "_BG" group, or the recorded
-    // cookie has none at all (this site has no sale opt-out to get wrong). Anything else
-    // means the decisive control exists but isn't visible to us yet.
+    // cookie has none at all (this site has no sale opt-out to get wrong — marriott.com
+    // expresses it inside an ordinary advertising category instead).
     if (ids.some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id))) return true;
     const recorded = readOneTrustConsentGroups();
     return Boolean(recorded) && !Object.keys(recorded).some((id) => ONETRUST_CCPA_GROUP_ID_RE.test(id));
@@ -3456,15 +3728,17 @@
 
     const entries = oneTrustCategoryEntries();
     const expectedGroups = {};
+    const preferenceCarryingIds = [];
     for (const entry of entries) {
       const desired = desiredOneTrustEntryState(entry, prefs);
       if (desired === null) continue;
       expectedGroups[entry.id] = desired;
+      if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(entry.id);
       // Positive evidence the choice has NOT been applied: the control itself disagrees.
       const toggle = document.getElementById(`ot-group-id-${entry.id}`);
       if (toggle && Boolean(toggle.checked) !== desired) return false;
     }
-    if (!oneTrustExpectationIsDecisive(expectedGroups, prefs)) return false;
+    if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
 
     return oneTrustConsentGroupsStrictMatch(expectedGroups);
   }

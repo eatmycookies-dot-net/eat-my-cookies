@@ -170,7 +170,7 @@ Those are not always the same thing, especially for cross-origin iframe CMPs suc
 
 ### Requirements
 
-- Node.js
+- Node.js 24 (the version in `.nvmrc`, also what CI runs). Node 22.13+ works too; older majors are not supported by the dev dependencies.
 
 ### Install
 

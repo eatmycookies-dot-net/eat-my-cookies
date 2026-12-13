@@ -5,6 +5,9 @@
   "description": "Dev tooling for the Eat My Cookies Chrome extension",
   "author": "Eat My Cookies",
   "homepage": "https://eatmycookies.net",
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:zip": "node scripts/build.mjs --zip",
@@ -39,7 +42,8 @@
     "test:all": "npm run test:unit && npm run test:static && npm run test:e2e",
     "test:vpn-setup": "node tests/vpn-connect.js",
     "test:detect-cmp": "node tests/detect-cmp.js",
-    "test:e2e:vpn": "node tests/validate.js --vpn"
+    "test:e2e:vpn": "node tests/validate.js --vpn",
+    "test:e2e:marriott": "node tests/marriott-onetrust-modes.js"
   },
   "devDependencies": {
     "jsdom": "^29.1.0",
