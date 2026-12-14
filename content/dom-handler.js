@@ -1345,10 +1345,53 @@ function didomiDismissSelectors() {
   ];
 }
 
+// One Shopify consent flow per page at a time. Three handlers can see the same banner within
+// a few hundred ms of each other: handleShopifyBanner (main.js, from bootstrap and its Shopify
+// watch), executeShopifyFlow (this file, from the late DOM watcher), and the MAIN-world
+// privacyBanner handler in cmp-api-handler.js. Run together they clicked Save/Decline several
+// times and recorded the action twice, and in human testing on ceespronkstore.com (custom mode,
+// EU VPN) the preferences dialog was left open with Save focused but unsaved.
+// The lock lives on a DOM attribute because the MAIN world cannot see isolated-world
+// variables; cmp-api-handler.js reads and writes the same attribute. Claiming is a synchronous
+// read-then-write, so it cannot interleave with the other world. The timestamp lets a lock
+// left behind by a navigation or crash expire instead of blocking the page forever.
+const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';
+const SHOPIFY_FLOW_LOCK_TTL_MS = 20000;
+
+function claimShopifyFlow() {
+  const root = document.documentElement;
+  if (!root) return null;
+  const current = root.getAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+  if (current) {
+    const claimedAt = Number(current.split(':')[1]);
+    if (Number.isFinite(claimedAt) && Date.now() - claimedAt < SHOPIFY_FLOW_LOCK_TTL_MS) return null;
+  }
+  const token = `isolated-${Math.random().toString(36).slice(2)}:${Date.now()}`;
+  root.setAttribute(SHOPIFY_FLOW_LOCK_ATTR, token);
+  return token;
+}
+
+function releaseShopifyFlow(token) {
+  const root = document.documentElement;
+  if (token && root?.getAttribute(SHOPIFY_FLOW_LOCK_ATTR) === token) {
+    root.removeAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+  }
+}
+
 async function executeShopifyFlow(cmp, prefs) {
   if (!hasVisibleSelector(SHOPIFY_ACTIONABLE_SURFACE_SELECTORS)) {
     return false;
   }
+  const token = claimShopifyFlow();
+  if (!token) return false;
+  try {
+    return await executeShopifyFlowLocked(cmp, prefs);
+  } finally {
+    releaseShopifyFlow(token);
+  }
+}
+
+async function executeShopifyFlowLocked(cmp, prefs) {
 
   const bannerRoot = firstVisibleElement(['#shopify-pc__banner', '.shopify-pc__banner__dialog', '#privacy-cookie-banner']);
   const prefsRoot = firstVisibleElement(['#shopify-pc__prefs__dialog', '.shopify-pc__prefs__dialog', '#privacy-preferences-modal']);

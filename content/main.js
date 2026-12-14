@@ -1433,6 +1433,17 @@ async function handleSiteSpecificFlow(siteOverrides, prefs) {
 async function handleShopifyBanner(prefs) {
   if (await isManualConsentOpenSuppressed()) return false;
   if (!hasVisibleShopifySurface()) return false;
+  // Shared with dom-handler.js's executeShopifyFlow: only one Shopify flow acts per page.
+  const token = claimShopifyFlow();
+  if (!token) return false;
+  try {
+    return await handleShopifyBannerLocked(prefs);
+  } finally {
+    releaseShopifyFlow(token);
+  }
+}
+
+async function handleShopifyBannerLocked(prefs) {
 
   const dialog = findVisibleShopifyPrefsDialog();
   const banner = findVisibleShopifyBanner();

@@ -2907,3 +2907,31 @@ describe('main.js — 20 Minutes consent-or-pay classification (live-verified 20
     expect(source).toContain('await waitForSiteSelectors(config.detectSelectors, config.detectTimeoutMs ?? 4000);');
   });
 });
+
+describe('Shopify — one consent flow per page (ceespronkstore.com, 2026-12-13)', () => {
+  const mainSource = readSource('content/main.js');
+  const domSource = readSource('content/dom-handler.js');
+
+  it('both Shopify handlers take the same lock before acting', () => {
+    // handleShopifyBanner (main.js) and executeShopifyFlow (dom-handler.js) raced on the
+    // same preferences dialog: Save was clicked three times and the action recorded twice.
+    expect(domSource).toContain("const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';");
+    expect(domSource).toMatch(/async function executeShopifyFlow\(cmp, prefs\) \{[\s\S]*?const token = claimShopifyFlow\(\);\s*if \(!token\) return false;[\s\S]*?finally \{\s*releaseShopifyFlow\(token\);/);
+    expect(mainSource).toMatch(/async function handleShopifyBanner\(prefs\) \{[\s\S]*?const token = claimShopifyFlow\(\);\s*if \(!token\) return false;[\s\S]*?finally \{\s*releaseShopifyFlow\(token\);/);
+  });
+});
+
+describe('Shopify — MAIN-world handler shares the lock', () => {
+  const domSource = readSource('content/dom-handler.js');
+  const apiSource = readSource('content/cmp-api-handler.js');
+
+  it('uses the same DOM attribute as the isolated world', () => {
+    // The MAIN-world privacyBanner handler also clicked Decline, so a reject was
+    // recorded as both dom:shopify and cmp_api:Shopify.
+    const attr = "const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';";
+    expect(domSource).toContain(attr);
+    expect(apiSource).toContain(attr);
+    expect(apiSource).toMatch(/privacyBanner: async \(w, prefs\) => \{[\s\S]*?const token = claimShopifyFlowLock\(\);\s*if \(!token\) return false;/);
+    expect(apiSource).toContain('.finally(() => releaseShopifyFlowLock(token));');
+  });
+});

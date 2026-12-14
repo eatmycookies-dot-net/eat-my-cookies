@@ -472,69 +472,29 @@
       if (!w.privacyBanner) return false;
       if (!hasVisibleSelector(CMP_SELECTORS.privacyBanner ?? [])) return false;
       if (prefs.globalPreference === 'custom') return false;
-
-      const bannerClicked = prefs.globalPreference === 'accept_all'
-        ? activateVisibleElement(firstVisibleElement([
-          '#shopify-pc__banner__btn-accept',
-          'button.shopify-pc__banner__btn-accept',
-          '#privacy-banner-accept-button',
-        ]))
-        : prefs.globalPreference === 'reject_all'
-          ? activateVisibleElement(firstVisibleElement([
-            '#shopify-pc__banner__btn-decline',
-            'button.shopify-pc__banner__btn-decline',
-            '#privacy-banner-decline-button',
-          ]))
-          : false;
-      if (bannerClicked) {
-        return 'cmp_api:Shopify';
+      // Shares the per-page Shopify lock with the isolated-world handlers (see
+      // claimShopifyFlow in dom-handler.js); without it all three clicked Decline and the
+      // reject was counted twice.
+      const token = claimShopifyFlowLock();
+      if (!token) return false;
+      let result;
+      try {
+        result = await runPrivacyBannerFlow(w, prefs);
+      } catch (error) {
+        releaseShopifyFlowLock(token);
+        throw error;
       }
-
-      if (typeof w.privacyBanner.showPreferences === 'function' &&
-        !hasVisibleSelector(shopifyPreferenceSelectors())) {
-        try {
-          await w.privacyBanner.showPreferences();
-        } catch (_) {}
+      if (!result) {
+        releaseShopifyFlowLock(token);
+        return result;
       }
-
-      const consentApi = await waitForShopifyConsentApi(w, 6000);
-      if (!consentApi?.setTrackingConsent) return false;
-
-      const desiredConsent = {
-        marketing: prefs.globalPreference === 'accept_all'
-          ? true
-          : prefs.globalPreference === 'reject_all'
-            ? false
-            : Boolean(prefs.advertising),
-        analytics: prefs.globalPreference === 'accept_all'
-          ? true
-          : prefs.globalPreference === 'reject_all'
-            ? false
-            : Boolean(prefs.analytics),
-        preferences: prefs.globalPreference === 'accept_all'
-          ? true
-          : prefs.globalPreference === 'reject_all'
-            ? false
-            : Boolean(prefs.functional) || prefs.uncategorized === 'accept',
-      };
-
-      const submission = await submitShopifyConsent(consentApi, desiredConsent);
-      if (!submission.ok) return false;
-
-      await waitForShopifyConsent(consentApi, desiredConsent, 2500).catch(() => false);
-
-      closeShopifyPrivacyUi();
-      cleanupShopifyPrivacyArtifacts();
-      await delay(150);
-      _handled = true;
-      document.dispatchEvent(new CustomEvent('__emc_handled__', {
-        detail: {
-          method: prefs.globalPreference === 'custom'
-            ? 'cmp_api:Shopify:custom'
-            : 'cmp_api:Shopify',
-        },
-      }));
-      return false;
+      // A banner click returns at once, while Shopify is still closing the banner. Hold the
+      // lock until it is gone so an isolated-world handler does not click it again, but do
+      // not delay the result: the isolated side only waits a few seconds for it.
+      void waitForDismissal(CMP_SELECTORS.privacyBanner ?? [], 7000)
+        .catch(() => false)
+        .finally(() => releaseShopifyFlowLock(token));
+      return result;
     },
     Osano: async (w, prefs) => {
       const cm = w.Osano?.cm;
@@ -2178,6 +2138,97 @@
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     return false;
+  }
+
+  // Body of the privacyBanner handler, run only while it holds the Shopify lock.
+  async function runPrivacyBannerFlow(w, prefs) {
+    const bannerClicked = prefs.globalPreference === 'accept_all'
+      ? activateVisibleElement(firstVisibleElement([
+        '#shopify-pc__banner__btn-accept',
+        'button.shopify-pc__banner__btn-accept',
+        '#privacy-banner-accept-button',
+      ]))
+      : prefs.globalPreference === 'reject_all'
+        ? activateVisibleElement(firstVisibleElement([
+          '#shopify-pc__banner__btn-decline',
+          'button.shopify-pc__banner__btn-decline',
+          '#privacy-banner-decline-button',
+        ]))
+        : false;
+    if (bannerClicked) {
+      return 'cmp_api:Shopify';
+    }
+
+    if (typeof w.privacyBanner.showPreferences === 'function' &&
+      !hasVisibleSelector(shopifyPreferenceSelectors())) {
+      try {
+        await w.privacyBanner.showPreferences();
+      } catch (_) {}
+    }
+
+    const consentApi = await waitForShopifyConsentApi(w, 6000);
+    if (!consentApi?.setTrackingConsent) return false;
+
+    const desiredConsent = {
+      marketing: prefs.globalPreference === 'accept_all'
+        ? true
+        : prefs.globalPreference === 'reject_all'
+          ? false
+          : Boolean(prefs.advertising),
+      analytics: prefs.globalPreference === 'accept_all'
+        ? true
+        : prefs.globalPreference === 'reject_all'
+          ? false
+          : Boolean(prefs.analytics),
+      preferences: prefs.globalPreference === 'accept_all'
+        ? true
+        : prefs.globalPreference === 'reject_all'
+          ? false
+          : Boolean(prefs.functional) || prefs.uncategorized === 'accept',
+    };
+
+    const submission = await submitShopifyConsent(consentApi, desiredConsent);
+    if (!submission.ok) return false;
+
+    await waitForShopifyConsent(consentApi, desiredConsent, 2500).catch(() => false);
+
+    closeShopifyPrivacyUi();
+    cleanupShopifyPrivacyArtifacts();
+    await delay(150);
+    _handled = true;
+    document.dispatchEvent(new CustomEvent('__emc_handled__', {
+      detail: {
+        method: prefs.globalPreference === 'custom'
+          ? 'cmp_api:Shopify:custom'
+          : 'cmp_api:Shopify',
+      },
+    }));
+    return false;
+  }
+
+  // MAIN-world side of the per-page Shopify lock. Must match SHOPIFY_FLOW_LOCK_ATTR and
+  // the token format in dom-handler.js's claimShopifyFlow.
+  const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';
+  const SHOPIFY_FLOW_LOCK_TTL_MS = 20000;
+
+  function claimShopifyFlowLock() {
+    const root = document.documentElement;
+    if (!root) return null;
+    const current = root.getAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+    if (current) {
+      const claimedAt = Number(current.split(':')[1]);
+      if (Number.isFinite(claimedAt) && Date.now() - claimedAt < SHOPIFY_FLOW_LOCK_TTL_MS) return null;
+    }
+    const token = `main-${Math.random().toString(36).slice(2)}:${Date.now()}`;
+    root.setAttribute(SHOPIFY_FLOW_LOCK_ATTR, token);
+    return token;
+  }
+
+  function releaseShopifyFlowLock(token) {
+    const root = document.documentElement;
+    if (token && root?.getAttribute(SHOPIFY_FLOW_LOCK_ATTR) === token) {
+      root.removeAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+    }
   }
 
   function getShopifyConsentApi(w = window) {
