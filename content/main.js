@@ -2819,23 +2819,41 @@ async function handleDW(prefs) {
 
 async function handleFT(siteOverrides, prefs) {
   // FT's real consent actions happen inside a cross-origin Sourcepoint iframe.
-  // This page-level helper only opens the correct manager entry point for the US variant,
-  // where FT injects a "Manage Cookies" / "Do Not Sell My Personal Information" link
-  // outside the iframe. Success is reported by the dedicated frame handler.
-  if (prefs.globalPreference === 'accept_all' || siteOverrides.alwaysAccept) {
-    return false;
-  }
+  // This page-level helper only opens the correct manager entry point; success is
+  // reported by the dedicated frame handler.
   if (isFlowCoolingDown('ft')) return true;
 
-  const openerSelectors = [
+  // US visitors get no banner at all: FT silently writes a default FTConsent with
+  // sellorshareOnsite:on, and the only opt-out is the footer link that FT relabels
+  // from "Manage Cookies" to "Do Not Sell My Personal Information" once Sourcepoint
+  // has decided the visit is US (confirmed live 2026-12-14). Clicked before the
+  // relabel, the same link opens the GDPR privacy manager, whose Reject closes the
+  // modal but never records the US opt-out. So wait for the relabelled link (or
+  // the EU notice frame) before choosing an opener.
+  const usOpenerSelectors = [
     'a[aria-label*="do not sell my personal information" i]',
     'button[aria-label*="do not sell my personal information" i]',
     'a[title*="do not sell my personal information" i]',
     'button[title*="do not sell my personal information" i]',
+    'text:do not sell my personal information',
+  ];
+  const region = await waitForFTRegionSignal(usOpenerSelectors, 6000);
+  if (region === 'us') {
+    const wantsOptOut = prefs.ccpaDoNotSell !== false;
+    if (ftSellOrShareOptedOut() === wantsOptOut) return true;
+    startFlowCooldown('ft');
+    return clickElement(usOpenerSelectors);
+  }
+
+  if (prefs.globalPreference === 'accept_all' || siteOverrides.alwaysAccept) {
+    return false;
+  }
+
+  const openerSelectors = [
+    ...usOpenerSelectors,
     'a[href*="/preferences/manage-cookies"]',
     'button[data-trackable*="Manage Cookies" i]',
     'a[data-trackable*="Manage Cookies" i]',
-    'text:do not sell my personal information',
     'text:manage cookies',
   ];
 
@@ -2844,6 +2862,27 @@ async function handleFT(siteOverrides, prefs) {
 
   startFlowCooldown('ft');
   return clickElement(openerSelectors);
+}
+
+async function waitForFTRegionSignal(usOpenerSelectors, timeoutMs) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (usOpenerSelectors.some((selector) => {
+      const el = queryElement(selector);
+      return el && isVisible(el);
+    })) return 'us';
+    if (hasVisibleFTConsentFrame()) return 'notice';
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return null;
+}
+
+function ftSellOrShareOptedOut() {
+  const raw = readCookie('FTConsent');
+  if (!raw) return false;
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch (_) {}
+  return /(?:^|,)sellorshareOnsite:off(?:,|$)/.test(decoded);
 }
 
 async function handleEuronews(prefs) {
@@ -4829,16 +4868,22 @@ function trackFTOutcome(prefs) {
   if (window.__emcFTTrackerAttached) return;
   window.__emcFTTrackerAttached = true;
 
-  const baseline = readFTConsentSnapshot();
+  // Baseline is taken when FT's consent frame first shows, not at document
+  // start: FT writes its own default FTConsent for US visitors on every first
+  // load, and counting that as a user choice reported an action for nothing.
+  let baseline = null;
   let sawVisibleBanner = false;
   const started = Date.now();
   const timeoutMs = 20000;
 
   const tick = async () => {
     const visible = hasVisibleFTConsentFrame();
-    if (visible) sawVisibleBanner = true;
+    if (visible && !sawVisibleBanner) {
+      sawVisibleBanner = true;
+      baseline = readFTConsentSnapshot();
+    }
 
-    if (ftConsentChanged(baseline) || (sawVisibleBanner && !visible)) {
+    if (sawVisibleBanner && (ftConsentChanged(baseline) || !visible)) {
       stop();
       await reportAction(
         prefs.globalPreference === 'accept_all' ? 'sourcepoint:ft:accept_all' : 'sourcepoint:ft:reject_all',

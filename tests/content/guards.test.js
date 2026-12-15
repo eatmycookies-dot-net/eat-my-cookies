@@ -2967,3 +2967,38 @@ describe('OneTrust — bulk resync is reported, and fellowproducts.com reloads a
     expect(mainSource).toMatch(/const REJECT_RELOAD_GUARD_HOSTS = new Set\(\[[\s\S]*?'fellowproducts\.com',\s*\]\);/);
   });
 });
+
+describe('ft.com — US "Do Not Sell" flow (2026-12-14)', () => {
+  const frameSource = readSource('content/sp-frame-handler.js');
+  const mainSource = readSource('content/main.js');
+
+  it('judges FT frame progress against a baseline, not by the default FTConsent merely existing', () => {
+    // FT writes a default FTConsent for every US first visit. Treating its presence as
+    // "saved" made every click return early, leaving the privacy manager open.
+    expect(frameSource).toContain('ftConsentBaseline = readFTFrameConsentSnapshot();');
+    expect(frameSource).not.toContain("if (document.cookie.includes('FTConsent=')) return true;");
+    expect(frameSource).toMatch(/function ftConsentPersisted\(\) \{[\s\S]*?now\.ftConsent !== base\.ftConsent/);
+  });
+
+  it('handles the US privacy manager by clicking the Block/Allow segment, and leaves a matching one alone', () => {
+    expect(frameSource).toContain('if (isFTUsNatPrivacyManagerFrame()) {');
+    // The switch ignores clicks on the button itself; the segment is idempotent.
+    expect(frameSource).toContain("const segment = toggle.querySelector(wantsOptOut ? 'span.off' : 'span.on');");
+    // A switch already in the wanted state means the user reopened it: never auto-save.
+    expect(frameSource).toContain("if (toggle.getAttribute('aria-checked') === desiredChecked) return true;");
+    expect(frameSource).toContain("'button[title=\"Save and Exit\" i]'");
+  });
+
+  it('waits for the relabelled US link and only opens it when the saved choice differs', () => {
+    // Clicking "Manage Cookies" before FT relabels it opens the GDPR manager, which never
+    // records the US opt-out.
+    expect(mainSource).toContain("const region = await waitForFTRegionSignal(usOpenerSelectors, 6000);");
+    expect(mainSource).toContain('if (ftSellOrShareOptedOut() === wantsOptOut) return true;');
+    expect(mainSource).toMatch(/function ftSellOrShareOptedOut\(\) \{[\s\S]*?sellorshareOnsite:off/);
+  });
+
+  it('does not count FT\'s own default cookie as a user action', () => {
+    expect(mainSource).toMatch(/if \(visible && !sawVisibleBanner\) \{\s*sawVisibleBanner = true;\s*baseline = readFTConsentSnapshot\(\);/);
+    expect(mainSource).toContain('if (sawVisibleBanner && (ftConsentChanged(baseline) || !visible)) {');
+  });
+});
