@@ -36,6 +36,11 @@ const REJECT_RELOAD_GUARD_HOSTS = new Set([
   // no memory of the prior attempt re-opens real, on-page UI and can repeat, hitting
   // the loop-breaker in utils/loop-detection.js and auto-disabling the extension here.
   'kpmg.com',
+  // fellowproducts.com: confirmed live 2026-12-13 (EU VPN, storage cleared per load) that
+  // saving from the OneTrust preference center ("Confirm My Choices") writes the cookie
+  // and then reloads the page. Without this guard the save was applied correctly but
+  // never reached the activity log, because the reload beat the report.
+  'fellowproducts.com',
 ]);
 const PRE_HANDLE_PENDING_TTL_MS = 20000;
 // How long a reloaded page waits for OneTrust to finish persisting consent before

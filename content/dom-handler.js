@@ -3761,14 +3761,54 @@ function oneTrustConsentAlreadySatisfied(prefs) {
   if (typeof prefs?.ccpaDoNotSell !== 'boolean') return false;
   if (hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) return false;
 
+  const toggles = oneTrustCategoryToggles();
+  if (!toggles.length) return oneTrustRecordedConsentAlreadySatisfied(prefs);
+
   const expectedGroups = {};
   const preferenceCarryingIds = [];
-  for (const entry of oneTrustCategoryToggles()) {
+  for (const entry of toggles) {
     const desired = desiredOneTrustEntryState(entry, prefs);
     if (desired === null) continue;
     expectedGroups[entry.id] = desired;
     if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(entry.id);
     if (Boolean(entry.toggle?.checked) !== desired) return false;
+  }
+  if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
+
+  return oneTrustConsentGroupsStrictMatch(expectedGroups);
+}
+
+// Group ids whose meaning OneTrust fixes by convention, so they can be judged without the
+// preference center's label text.
+const ONETRUST_STANDARD_GROUP_ID_RE = /^C000[1-5]$/;
+
+// Fallback for a page where the preference center has not been rendered, so there are no
+// toggles to read. Measured on fellowproducts.com, Dec 13, 2026 (EU VPN): saving reloads the
+// page, and on the reloaded page the cookie already held the user's choice
+// (C0001:1, C0002-5:0, interaction recorded) but no category rows existed yet. With no
+// categories the check above could never pass, so the DOM handler opened the preference
+// center from the footer "Cookie Preferences" link on every load and left it open.
+//
+// Judged from the recorded cookie alone, and only when every recorded group is a standard
+// id (C0001-C0005 or a "_BG" opt-out): a numeric or vendor-specific id (marriott.com's
+// 1/3/4/6, TCF stacks) cannot be mapped to a preference without its label, so any such
+// group keeps the old answer, "not satisfied". The decisiveness rules are unchanged.
+function oneTrustRecordedConsentAlreadySatisfied(prefs) {
+  const recorded = readOneTrustConsentGroups();
+  const ids = recorded ? Object.keys(recorded) : [];
+  if (!ids.length) return false;
+  if (!ids.every((id) => ONETRUST_STANDARD_GROUP_ID_RE.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) {
+    return false;
+  }
+
+  const expectedGroups = {};
+  const preferenceCarryingIds = [];
+  for (const id of ids) {
+    const entry = { id, text: '' };
+    const desired = desiredOneTrustEntryState(entry, prefs);
+    if (desired === null) return false;
+    expectedGroups[id] = desired;
+    if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(id);
   }
   if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
 

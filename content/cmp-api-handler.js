@@ -1600,6 +1600,17 @@
       // See applyOneTrustBulkStateViaApi: some builds ship AllowAll instead of Accept.
       window.OneTrust.AllowAll();
     }
+    // Announce it, the same way applyOneTrustExpectedGroupsViaApi() does for the
+    // per-category write. This bulk write used to tell nobody. That stayed hidden while the
+    // DOM handler re-opened the preference center and re-saved on top of it; once the DOM
+    // handler stopped re-opening an already-recorded choice (fellowproducts.com fix,
+    // 2026-12-13), mlb.com applied the user's choice here and the counter never moved.
+    // Same rule as the per-category path: stay silent if a banner is on screen, and let the
+    // banner flow own the report.
+    if (hasVisibleSelector(ONETRUST_VISIBLE_SELECTORS)) return;
+    document.dispatchEvent(new CustomEvent('__emc_handled__', {
+      detail: { method: ONETRUST_RESYNC_METHOD },
+    }));
   }
 
   // Proactively syncs Guardian's USNat/CCPA opt-out via the real _sp_.usnat API

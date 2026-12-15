@@ -2935,3 +2935,35 @@ describe('Shopify — MAIN-world handler shares the lock', () => {
     expect(apiSource).toContain('.finally(() => releaseShopifyFlowLock(token));');
   });
 });
+
+describe('OneTrust — recorded-cookie fallback when no preference center is rendered (fellowproducts.com, 2026-12-13)', () => {
+  const domSource = readSource('content/dom-handler.js');
+
+  it('judges the saved cookie only when there are no toggles to read, and only for standard group ids', () => {
+    // fellowproducts.com reloads after saving. On the reloaded page no category rows exist
+    // yet, so the toggle-based check could never pass and the DOM handler reopened the
+    // preference center from the footer link on every load, leaving it open.
+    expect(domSource).toContain('if (!toggles.length) return oneTrustRecordedConsentAlreadySatisfied(prefs);');
+    expect(domSource).toContain('const ONETRUST_STANDARD_GROUP_ID_RE = /^C000[1-5]$/;');
+    // Numeric or vendor ids (marriott.com 1/3/4/6, cnbc.com's numeric groups) cannot be
+    // mapped without labels, so any such group keeps the old "not satisfied" answer.
+    expect(domSource).toContain('if (!ids.every((id) => ONETRUST_STANDARD_GROUP_ID_RE.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) {');
+    // The same decisiveness rules apply: a site default (no recorded interaction) never counts.
+    expect(domSource).toMatch(/function oneTrustRecordedConsentAlreadySatisfied\(prefs\) \{[\s\S]*?if \(!oneTrustExpectationIsDecisive\(expectedGroups, prefs, preferenceCarryingIds\)\) return false;\s*return oneTrustConsentGroupsStrictMatch\(expectedGroups\);/);
+  });
+});
+
+describe('OneTrust — bulk resync is reported, and fellowproducts.com reloads are guarded (2026-12-13)', () => {
+  const apiSource = readSource('content/cmp-api-handler.js');
+  const mainSource = readSource('content/main.js');
+
+  it('announces the bulk RejectAll/Accept resync the same way as the per-category one', () => {
+    // mlb.com: once the DOM handler stopped re-opening an already-recorded choice, the bulk
+    // resync applied the user's choice and the counter never moved.
+    expect(apiSource).toMatch(/window\.OneTrust\.AllowAll\(\);\s*\}[\s\S]{0,900}?if \(hasVisibleSelector\(ONETRUST_VISIBLE_SELECTORS\)\) return;\s*document\.dispatchEvent\(new CustomEvent\('__emc_handled__', \{\s*detail: \{ method: ONETRUST_RESYNC_METHOD \},/);
+  });
+
+  it('persists the pending report across fellowproducts.com\'s reload-after-save', () => {
+    expect(mainSource).toMatch(/const REJECT_RELOAD_GUARD_HOSTS = new Set\(\[[\s\S]*?'fellowproducts\.com',\s*\]\);/);
+  });
+});
