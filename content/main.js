@@ -1150,20 +1150,28 @@ function installManualConsentOpenGuard() {
   }, true);
 }
 
+// OneTrust's own reopen hooks. Sites may put them on a bare element with no link,
+// button role or tabindex (cwtv.com: <li class="ot-sdk-show-settings">), which the
+// generic clickable lookup misses, so a manual reopen was not recognised and the
+// open preference center got auto-applied and saved again.
+const ONETRUST_REOPEN_HOOK_SELECTOR = '.ot-sdk-show-settings, #ot-sdk-btn, .optanon-show-settings';
+const MANUAL_CONSENT_CLICKABLE_SELECTOR = `a, button, [role="button"], [tabindex], ${ONETRUST_REOPEN_HOOK_SELECTOR}`;
+
 function manualConsentClickTarget(event) {
   const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
   for (const node of path) {
     if (node instanceof Element) {
-      const target = node.closest?.('a, button, [role="button"], [tabindex]');
+      const target = node.closest?.(MANUAL_CONSENT_CLICKABLE_SELECTOR);
       if (target) return target;
     }
   }
   return event.target instanceof Element
-    ? event.target.closest('a, button, [role="button"], [tabindex]')
+    ? event.target.closest(MANUAL_CONSENT_CLICKABLE_SELECTOR)
     : null;
 }
 
 function isManualConsentOpenTarget(target) {
+  if (target.matches?.(ONETRUST_REOPEN_HOOK_SELECTOR)) return true;
   const textParts = [
     target.textContent,
     target.getAttribute?.('aria-label'),
@@ -5238,6 +5246,14 @@ async function reportAction(method, preference, { noRejectAvailable } = {}) {
   // clicking) must always be allowed to report the action it actually completed —
   // only a load that hasn't taken a slot gets turned away once the ceiling is full.
   const actionSignature = currentRunSignature ?? preference;
+  // One page load is one action. Several handlers can each finish the same page's
+  // choice (volvocars.com via VPN, 2026-12-14: the MAIN-world OneTrust resync/ccpa
+  // result and the DOM handler dismissing a late banner both reported). The marker
+  // is only set below by a real report and is scoped to this document, so a site
+  // that reloads after saving still reports once on each load.
+  if (wasHandledForCurrentPage(actionSignature)) {
+    return { ok: true, deduped: true };
+  }
   if (hasExhaustedConsentReports(actionSignature)) {
     return { ok: true, repeatCeilingReached: true };
   }
@@ -5544,9 +5560,13 @@ function isFlowCoolingDown(scope) {
 function shouldRetryOneTrustAfterReload(signature) {
   const navigationEntry = performance.getEntriesByType?.('navigation')?.[0];
   if (navigationEntry?.type !== 'reload') return false;
-  if (!ONETRUST_RELOAD_RETRY_SELECTORS.some((selector) => isVisible(document.querySelector(selector)))) {
-    return false;
-  }
+  // Most pages lack at least one of these (cwtv.com has no banner element), and
+  // isVisible() throws on null, which used to abort bootstrap.
+  const hasVisibleOneTrustSurface = ONETRUST_RELOAD_RETRY_SELECTORS.some((selector) => {
+    const el = document.querySelector(selector);
+    return Boolean(el) && isVisible(el);
+  });
+  if (!hasVisibleOneTrustSurface) return false;
   try {
     const key = reloadRetryKey(signature);
     if (sessionStorage.getItem(key) === '1') return false;

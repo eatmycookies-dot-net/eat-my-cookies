@@ -1676,7 +1676,8 @@ describe('cmp-api-handler.js — Fides support (live-verified 2026-08-09)', () =
     // (#fides-banner-container) plus a separate modal (#fides-modal), and only
     // Fides' own banner click handlers resolve banner visibility — the notice
     // API is a completely separate concern.
-    expect(source).toContain('if (hasFidesTcfBanner()) {');
+    // TCF banners always click; a non-TCF banner only clicks for plain reject/accept (lush.com, 2026-12-14).
+    expect(source).toContain('if (hasFidesTcfBanner() && (isFidesTcfSite() || !wantsExactNotices)) {');
     expect(source).toContain('return await handleFidesTcfBanner(prefs);');
     expect(source).toContain("function hasFidesTcfBanner() {");
     expect(source).toContain("return !!document.querySelector('#fides-banner-container, #fides-modal');");
@@ -3000,5 +3001,92 @@ describe('ft.com — US "Do Not Sell" flow (2026-12-14)', () => {
   it('does not count FT\'s own default cookie as a user action', () => {
     expect(mainSource).toMatch(/if \(visible && !sawVisibleBanner\) \{\s*sawVisibleBanner = true;\s*baseline = readFTConsentSnapshot\(\);/);
     expect(mainSource).toContain('if (sawVisibleBanner && (ftConsentChanged(baseline) || !visible)) {');
+  });
+});
+
+describe('2026-12-14 fixes — cwtv.com, lush.com, volvocars.com', () => {
+  const domSource = readSource('content/dom-handler.js');
+  const apiSource = readSource('content/cmp-api-handler.js');
+  const mainSource = readSource('content/main.js');
+
+  it('does not open a OneTrust preference center the DOM flows cannot drive (cwtv.com tab layout)', () => {
+    expect(domSource).toMatch(/if \(oneTrustPreferenceCenterIsUnactionable\(\)\) \{\s*return \{ opened: false, scrollPosition: null \};/);
+    expect(domSource).toMatch(/function oneTrustPreferenceCenterIsUnactionable\(\) \{[\s\S]*?if \(oneTrustCategoryToggles\(\)\.length\) return false;/);
+  });
+
+  it('stops the DOM watcher when the user opens a consent UI themselves', () => {
+    expect(domSource).toMatch(/const checkOnce = async \(\) => \{[\s\S]*?await isManualConsentOpenSuppressed\(\)\) \{\s*done = true;\s*resolve\(null\);/);
+  });
+
+  it('recognises OneTrust reopen hooks on bare elements as manual opens', () => {
+    expect(mainSource).toContain("const ONETRUST_REOPEN_HOOK_SELECTOR = '.ot-sdk-show-settings, #ot-sdk-btn, .optanon-show-settings';");
+    expect(mainSource).toContain('if (target.matches?.(ONETRUST_REOPEN_HOOK_SELECTOR)) return true;');
+  });
+
+  it('reports at most one action per page load and preference signature', () => {
+    expect(mainSource).toMatch(/const actionSignature = currentRunSignature \?\? preference;[\s\S]{0,600}?if \(wasHandledForCurrentPage\(actionSignature\)\) \{\s*return \{ ok: true, deduped: true \};/);
+  });
+
+  it('saves exact Fides notices and then ends the banner through its own Save', () => {
+    expect(apiSource).toContain('const FIDES_ADVERTISING_RE = /adverti|marketing|');
+    expect(apiSource).toContain('await closeFidesBannerAfterApiConsent(3000);');
+    expect(apiSource).toMatch(/nativeClick\(FIDES_BANNER_MANAGE_PREFERENCES_SEL\)[\s\S]*?nativeClick\('#fides-modal \.fides-save-button'\)/);
+  });
+
+  it('handles the Securiti opt-in cc-window only when it is the opt-in variant (tim.com.br)', () => {
+    expect(domSource).toContain("const SECURITI_OPT_IN_BANNER = '.cc-window.cc-type-opt-in';");
+    expect(domSource).toMatch(/async function executeSecuritiOptInBannerFlow\(cmp, prefs\) \{\s*if \(!hasVisibleSelector\(\[SECURITI_OPT_IN_BANNER\]\)\) return false;/);
+    expect(domSource).toMatch(/if \(cmp\.id === 'privacytoolsbanner'\) \{\s*const securitiResult = await executeSecuritiOptInBannerFlow\(cmp, prefs\);/);
+    expect(domSource).toContain("clickFirstVisible(['.cmp-modal .cmp-save-btn'])");
+  });
+
+  it('matches non-English OneTrust functional labels in both worlds (volvocars.com/de)', () => {
+    for (const source of [domSource, apiSource]) {
+      expect(source).toContain('/functional|preference|personalization|funktional|fonctionnel|funcional|funzional|functionele/i');
+    }
+  });
+});
+
+describe('main.js — shouldRetryOneTrustAfterReload survives missing elements (cwtv.com, 2026-12-25)', () => {
+  const source = readSource('content/main.js');
+  const pick = (re) => source.match(re)[0];
+  const code = [
+    pick(/const ONETRUST_RELOAD_RETRY_SELECTORS = \[[\s\S]*?\n\];/),
+    pick(/function isVisible\(el\) \{[\s\S]*?\n\}/),
+    pick(/function shouldRetryOneTrustAfterReload\(signature\) \{[\s\S]*?\n\}/),
+  ].join('\n');
+
+  function run(sizes) {
+    const store = new Map();
+    const context = vm.createContext({
+      performance: { getEntriesByType: () => [{ type: 'reload' }] },
+      document: {
+        querySelector: (selector) => (selector in sizes
+          ? { getBoundingClientRect: () => ({ width: sizes[selector], height: sizes[selector] }) }
+          : null),
+      },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+      sessionStorage: {
+        getItem: (key) => store.get(key) ?? null,
+        setItem: (key, value) => store.set(key, value),
+      },
+      reloadRetryKey: (signature) => signature,
+    });
+    vm.runInContext(code, context);
+    return () => vm.runInContext("shouldRetryOneTrustAfterReload('sig')", context);
+  }
+
+  it('returns false when no OneTrust element exists', () => {
+    expect(run({})()).toBe(false);
+  });
+
+  it('returns false when the only OneTrust element is hidden', () => {
+    expect(run({ '#onetrust-pc-sdk': 0 })()).toBe(false);
+  });
+
+  it('retries once when the preference center is open but there is no banner element', () => {
+    const shouldRetry = run({ '#onetrust-pc-sdk': 100 });
+    expect(shouldRetry()).toBe(true);
+    expect(shouldRetry()).toBe(false);
   });
 });

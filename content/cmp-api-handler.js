@@ -662,7 +662,13 @@
       // Fides' own banner button click handlers resolve that. Must click the
       // real buttons for TCF experiences; the notice-level API alone silently
       // leaves the banner on screen.
-      if (hasFidesTcfBanner()) {
+      // A non-TCF banner_and_modal experience (lush.com/de/en, 2026-12-14) has
+      // per-notice consent the API can set exactly, so custom and the
+      // accept_all + ccpaDoNotSell hybrid take the API path below and then close
+      // the banner, instead of collapsing into the banner's "Opt out of all".
+      const wantsExactNotices = prefs.globalPreference === 'custom' ||
+        (prefs.globalPreference === 'accept_all' && prefs.ccpaDoNotSell === true);
+      if (hasFidesTcfBanner() && (isFidesTcfSite() || !wantsExactNotices)) {
         return await handleFidesTcfBanner(prefs);
       }
 
@@ -708,6 +714,11 @@
       document.dispatchEvent(new CustomEvent('__emc_handled__', {
         detail: { method: prefs.globalPreference === 'custom' ? 'cmp_api:Fides:custom' : 'cmp_api:Fides' },
       }));
+      // updateConsent() persists the choice but never hides Fides' own banner,
+      // which can also be inserted a moment after Fides initializes (measured
+      // ~140ms later on lush.com). Its close button only hides the UI; the
+      // saved consent stays and the banner does not return on reload.
+      await closeFidesBannerAfterApiConsent(3000);
       return false;
     },
     // Transcend Consent Manager (airgap.js). Confirmed live 2026-08-11 on
@@ -962,7 +973,7 @@
   }
 
   const FIDES_ESSENTIAL_RE = /essential|necessary|strictly required/i;
-  const FIDES_ADVERTISING_RE = /adverti|target.{0,15}ad|\bsale\b|\bsell(?:ing)?\b|shar(?:e|ing)[\s\S]{0,20}(personal|data)|\bgpp\b.*\bus\b|\bccpa\b/i;
+  const FIDES_ADVERTISING_RE = /adverti|marketing|target.{0,15}ad|\bsale\b|\bsell(?:ing)?\b|shar(?:e|ing)[\s\S]{0,20}(personal|data)|\bgpp\b.*\bus\b|\bccpa\b/i;
   const FIDES_ANALYTICS_RE = /analytic|performance|measur/i;
   const FIDES_FUNCTIONAL_RE = /functional/i;
 
@@ -1186,6 +1197,32 @@
       detail: { method: fidesTcfMethodFor(wantsFullAccept, prefs) },
     }));
     return false;
+  }
+
+  // After an API-only save the banner is still Fides' own pending prompt. The
+  // user path that ends it without changing anything is "Manage preferences" ->
+  // the modal (which renders the consent just saved) -> "Save"; confirmed live on
+  // lush.com/de/en that the modal shows the saved toggles and the choice survives a
+  // reload. Single native clicks: the shared synthetic click fires twice, which
+  // can open and immediately re-close the modal. Falls back to the banner's X.
+  async function closeFidesBannerAfterApiConsent(timeoutMs) {
+    if (!(await waitForFidesElementOnScreen('#fides-banner-container', timeoutMs))) return false;
+    // The container counts as on screen while it is still sliding in; its buttons
+    // only become clickable once they are inside the viewport (confirmed live).
+    await waitForFidesElementOnScreen(FIDES_BANNER_MANAGE_PREFERENCES_SEL, 2000);
+    const nativeClick = (selector) => {
+      const el = document.querySelector(selector);
+      if (!el || !isFidesElementOnScreen(el)) return false;
+      try { el.click(); return true; } catch (_) { return false; }
+    };
+    if (nativeClick(FIDES_BANNER_MANAGE_PREFERENCES_SEL) &&
+        await waitForFidesElementOnScreen('#fides-modal .fides-save-button', 2000) &&
+        nativeClick('#fides-modal .fides-save-button') &&
+        await waitForFidesTcfDismissal(3000)) {
+      return true;
+    }
+    nativeClick('#fides-banner-container .fides-close-button');
+    return waitForFidesTcfDismissal(3000);
   }
 
   function isFidesTcfSite() {
@@ -3602,11 +3639,14 @@
       return true;
     }
 
-    if (id === 'C0002' || /performance|analytics|measurement|statistics/i.test(text)) {
+    // Category-label words in other languages: volvocars.com/de (2026-12-14) labels C3
+    // "Funktionale Cookies", which used to fall through to "uncategorized" and was
+    // rejected in custom. Label nouns only, so a row's description text can't misroute it.
+    if (id === 'C0002' || /performance|analytics|measurement|statistics|analyse-cookies|statistik|statistiques|estad[ií]sticas|statistiche|analytische/i.test(text)) {
       return Boolean(prefs.analytics);
     }
 
-    if (id === 'C0003' || /functional|preference|personalization/i.test(text)) {
+    if (id === 'C0003' || /functional|preference|personalization|funktional|fonctionnel|funcional|funzional|functionele/i.test(text)) {
       return Boolean(prefs.functional);
     }
 

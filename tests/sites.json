@@ -129,14 +129,40 @@
     {
       "name": "Washington Post",
       "url": "https://www.washingtonpost.com/",
-      "region": "US",
-      "cmp": "Sourcepoint",
-      "tier": "sp-frame",
+      "region": "EU",
+      "cmp": "OneTrust",
+      "tier": "cmp-api",
+      "note": "Drift 2026-12-14: no longer Sourcepoint. US traffic gets no consent banner at all; EU (VPN) traffic gets OneTrust, served inconsistently from run to run (some loads never render it). Treat as partial.",
       "bannerSelectors": [
-        "[id^='sp_message_container']"
+        "#onetrust-banner-sdk"
       ],
       "consentSelectors": [
-        ".sp_choice_type_REJECT_ALL"
+        "#onetrust-reject-all-handler",
+        "#onetrust-pc-btn-handler"
+      ]
+    },
+    {
+      "name": "CW (US/OneTrust)",
+      "url": "https://www.cwtv.com/",
+      "region": "US",
+      "locale": "en-US",
+      "acceptLanguage": "en-US,en;q=0.9",
+      "cmp": "OneTrust",
+      "tier": "cmp-api",
+      "preference": "custom",
+      "note": "Added 2026-12-14. US-only OneTrust with no banner (ShowAlertNotice false); the footer 'Do Not Sell' item (li.ot-sdk-show-settings) opens a tab-layout preference center with an SSPD_BG privacy-choice group. The MAIN-world API applies consent; the DOM flows must not open or re-save that preference center.",
+      "categoryPreferences": {
+        "functional": true,
+        "analytics": false,
+        "advertising": false,
+        "ccpaDoNotSell": true,
+        "uncategorized": "reject"
+      },
+      "bannerSelectors": [
+        "#onetrust-pc-sdk"
+      ],
+      "consentSelectors": [
+        ".ot-sdk-show-settings"
       ]
     },
     {
@@ -1770,15 +1796,15 @@
     {
       "name": "Allround Automations",
       "url": "https://www.allroundautomations.com/",
-      "region": "US",
-      "locale": "en-US",
-      "acceptLanguage": "en-US,en;q=0.9",
-      "cmp": "Cookiebot",
-      "tier": "cmp-api",
+      "region": "EU",
+      "locale": "en-GB",
+      "acceptLanguage": "en-GB,en;q=0.9",
+      "cmp": "Complianz",
+      "tier": "dom",
       "preference": "custom",
       "handleWaitMs": 9000,
       "requireBannerDismissal": true,
-      "note": "US traffic currently gets Cookiebot by Usercentrics with a level-selection dialog. The API records consent, but the banner needs an explicit Cookiebot.hide() after submitCustomConsent()/withdraw() to disappear.",
+      "note": "Drift 2026-12-14: moved from Cookiebot to Complianz. EU (VPN) shows the banner and all modes were validated; US traffic gets the banner hidden, so there is nothing to dismiss there.",
       "categoryPreferences": {
         "functional": true,
         "analytics": false,
@@ -1787,19 +1813,13 @@
         "uncategorized": "reject"
       },
       "bannerSelectors": [
-        "#CybotCookiebotDialog",
-        "#CybotCookiebotDialogBody"
+        ".cmplz-cookiebanner",
+        "#cmplz-cookiebanner-container"
       ],
       "consentSelectors": [
-        "#CybotCookiebotDialogBodyLevelButtonAccept",
-        "#CybotCookiebotDialogBodyButtonDecline"
-      ],
-      "expectedCookiebotConsent": {
-        "necessary": true,
-        "preferences": true,
-        "statistics": false,
-        "marketing": false
-      }
+        ".cmplz-cookiebanner .cmplz-deny",
+        ".cmplz-cookiebanner .cmplz-save-preferences"
+      ]
     },
     {
       "name": "FedEx",
@@ -1888,11 +1908,27 @@
       ]
     },
     {
-      "name": "Volvo",
-      "url": "https://www.volvocars.com/en/",
+      "name": "Volvo (DE)",
+      "url": "https://www.volvocars.com/de/",
       "region": "EU",
-      "locale": "en-GB",
-      "acceptLanguage": "en-GB,en;q=0.9",
+      "locale": "de-DE",
+      "acceptLanguage": "de-DE,de;q=0.9,en;q=0.8",
+      "cmp": "OneTrust",
+      "tier": "dom",
+      "note": "The former https://www.volvocars.com/en/ URL serves Volvo's 404 page (checked 2026-12-14).",
+      "bannerSelectors": [
+        "#onetrust-banner-sdk"
+      ],
+      "consentSelectors": [
+        "#onetrust-reject-all-handler"
+      ]
+    },
+    {
+      "name": "Volvo (US)",
+      "url": "https://www.volvocars.com/us/",
+      "region": "US",
+      "locale": "en-US",
+      "acceptLanguage": "en-US,en;q=0.9",
       "cmp": "OneTrust",
       "tier": "dom",
       "bannerSelectors": [
@@ -2242,29 +2278,38 @@
       "name": "Danfoss Drives",
       "url": "https://discover-drives.danfoss.com/",
       "region": "EU",
-      "locale": "en-GB",
-      "acceptLanguage": "en-GB,en;q=0.9",
-      "cmp": "Borlabs Cookie",
+      "locale": "de-DE",
+      "acceptLanguage": "de-DE,de;q=0.9,en;q=0.8",
+      "cmp": "Cookie Information",
       "tier": "dom",
       "preference": "custom",
       "bannerWaitMs": 18000,
-      "handleWaitMs": 10000,
+      "handleWaitMs": 12000,
+      "note": "Drift 2026-12-14: discover-drives now redirects into danfoss.com/de-de/..., which serves Cookie Information instead of Borlabs. Validated in all modes from the US and through the EU VPN.",
       "categoryPreferences": {
         "functional": true,
         "analytics": false,
-        "advertising": true,
+        "advertising": false,
         "ccpaDoNotSell": true,
-        "uncategorized": "accept"
+        "uncategorized": "reject"
       },
       "bannerSelectors": [
-        "#BorlabsCookieBox",
-        ".show-cookie-box"
+        "#ccb-coiOverlay",
+        "#ccb-coi-banner-wrapper",
+        "#ccb-coiPage-1",
+        "#coiOverlay",
+        "#coiConsentBanner",
+        "#coi-banner-wrapper"
       ],
       "consentSelectors": [
-        ".cookie-box ._brlbs-btn-accept-all",
-        ".cookie-box ._brlbs-btn-accept-only-essential",
-        ".cookie-box ._brlbs-manage-btn>a",
-        "#CookiePrefSave"
+        ".summary-texts__show-details",
+        "#ccb-updateButton",
+        "#ccb-declineButton",
+        "#updateButton",
+        "#declineButton",
+        "#cookie_cat_functional",
+        "#cookie_cat_statistic",
+        "#cookie_cat_marketing"
       ]
     },
     {
@@ -2990,14 +3035,14 @@
       ]
     },
     {
-      "name": "TIM (BR/CookiesJSR)",
+      "name": "TIM (BR/Securiti opt-in banner)",
       "url": "https://www.tim.com.br/",
       "region": "BR",
       "locale": "pt-BR",
       "acceptLanguage": "pt-BR,pt;q=0.9,en;q=0.8",
       "cmp": "Privacy Tools Banner",
       "tier": "dom",
-      "preference": "accept_all",
+      "preference": "custom",
       "allowDirectDomValidation": true,
       "allowTrustedClickFallback": true,
       "handleWaitMs": 9000,
@@ -3008,8 +3053,18 @@
         "#securitiCmpCookiePrefBtn"
       ],
       "consentSelectors": [
-        ".cc-btn.cc-allow"
-      ]
+        ".cc-btn.cc-allow",
+        ".cc-btn.cc-dismiss",
+        "#securitiCmpCookiePrefBtn"
+      ],
+      "note": "Drift 2026-12-14: Securiti's cookieconsent banner in opt-in mode (.cc-type-opt-in), where Dispensar declines. cookiesjsr scripts are present but not what renders. Custom saves through Alterar preferências -> Salvar alterações.",
+      "categoryPreferences": {
+        "functional": true,
+        "analytics": false,
+        "advertising": false,
+        "ccpaDoNotSell": true,
+        "uncategorized": "reject"
+      }
     },
     {
       "name": "XP Investimentos (BR/LGPD Accept)",
@@ -3412,24 +3467,23 @@
       ]
     },
     {
-      "name": "Radio-Canada (QC/Cookie Alert)",
+      "name": "Radio-Canada (QC/Didomi)",
       "url": "https://ici.radio-canada.ca/",
       "region": "CA-QC",
       "locale": "fr-CA",
       "acceptLanguage": "fr-CA,fr;q=0.9,en-CA;q=0.8",
-      "cmp": "Radio-Canada Cookie Alert",
-      "tier": "dom",
+      "cmp": "Didomi",
+      "tier": "cmp-api",
       "preference": "reject_all",
-      "allowDirectDomValidation": true,
-      "allowTrustedClickFallback": true,
       "handleWaitMs": 9000,
-      "requireBannerDismissal": true,
+      "note": "Drift 2026-12-14: the custom #js-legal-disclaimer alert is gone; Didomi is loaded but only shows its notice to Canadian traffic. Not validatable without a Canadian route.",
       "bannerSelectors": [
-        "#js-legal-disclaimer",
-        ".g-alert-cookie"
+        "#didomi-host #didomi-notice",
+        "#didomi-popup"
       ],
       "consentSelectors": [
-        "button[title*=\"Accepter et fermer l'alerte\" i]"
+        "#didomi-notice-disagree-button",
+        "#didomi-notice-learn-more-button"
       ]
     },
     {
@@ -3466,15 +3520,23 @@
       "region": "EU",
       "locale": "de-DE",
       "acceptLanguage": "de-DE,de;q=0.9",
-      "cmp": "Portal Cookie Banner",
-      "tier": "dom",
+      "cmp": "Fides",
+      "tier": "cmp-api",
+      "preference": "custom",
+      "note": "Drift 2026-12-14: Portal Cookie Banner replaced by Ethyca Fides (non-TCF banner_and_modal, region de even from the US). Custom applies exact notices via Fides.updateConsent, then closes the banner through the modal's own Save. Lush reloads several times after accept and removes Fides itself (site behaviour).",
+      "categoryPreferences": {
+        "functional": true,
+        "analytics": false,
+        "advertising": false,
+        "ccpaDoNotSell": true,
+        "uncategorized": "reject"
+      },
       "bannerSelectors": [
-        "#portal-cookie-banner",
-        "[data-test='cookie__accept']",
-        "[data-test='cookie__reject']"
+        "#fides-banner-container"
       ],
       "consentSelectors": [
-        "[data-test='cookie__reject']"
+        "#fides-banner-container .fides-reject-all-button",
+        "#fides-modal .fides-save-button"
       ]
     },
     {

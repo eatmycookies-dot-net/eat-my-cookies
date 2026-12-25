@@ -712,6 +712,15 @@ async function runDOMHandler(prefs) {
       if (done || running) return;
       running = true;
       try {
+        // The user opened a consent UI themselves (footer reopen) while this watcher
+        // was still running: stand down. Without this, opening the preference center
+        // looked like a fresh actionable surface and was auto-applied and saved again
+        // (cwtv.com, 2026-12-14, on the page reloaded after the first save).
+        if (typeof isManualConsentOpenSuppressed === 'function' && await isManualConsentOpenSuppressed()) {
+          done = true;
+          resolve(null);
+          return;
+        }
         const result = await tryCMPs(cmps, prefs);
         if (result && !done) {
           done = true;
@@ -991,6 +1000,13 @@ async function tryCMPsCore(cmps, prefs) {
         return { method: `dom:${cmp.id}`, cmpName: cmp.name };
       }
       continue;
+    }
+    if (cmp.id === 'privacytoolsbanner') {
+      const securitiResult = await executeSecuritiOptInBannerFlow(cmp, prefs);
+      if (securitiResult) {
+        return { method: securitiResult, cmpName: cmp.name };
+      }
+      // Not the opt-in variant: fall through to the rule's own actions below.
     }
     if (cmp.id === 'trustarc') {
       const trustArcResult = await executeTrustArcFlow(cmp, prefs);
@@ -1959,6 +1975,48 @@ async function executeBorlabsFlow(cmp, prefs) {
   if (!(await waitForDismissal(cmp, selectorActions(borlabsDismissSelectors()), 5000))) return false;
 
   return prefs.globalPreference === 'custom' ? 'dom:borlabs:custom' : `dom:borlabs:${prefs.globalPreference}`;
+}
+
+// Securiti's cookieconsent banner in opt-in mode (tim.com.br, 2026-12-14):
+// "Aceitar" is .cc-allow and "Dispensar" (.cc-dismiss) DECLINES — the opposite of
+// the info-type banner (americanas.com.br) the rule's accept_all action was written
+// for, where dismiss acknowledges. Measured: clicking Dispensar stored only the two
+// locked categories as consented. "Alterar preferências" opens Securiti's modal,
+// whose unlocked categories are mapped by name and saved with "Salvar alterações".
+const SECURITI_OPT_IN_BANNER = '.cc-window.cc-type-opt-in';
+
+async function executeSecuritiOptInBannerFlow(cmp, prefs) {
+  if (!hasVisibleSelector([SECURITI_OPT_IN_BANNER])) return false;
+  const dismissSelectors = [SECURITI_OPT_IN_BANNER, '.cmp-modal'];
+  const dismissed = () => waitForDismissal(cmp, selectorActions(dismissSelectors), 6000);
+
+  if (prefs.globalPreference === 'accept_all') {
+    if (!clickFirstVisible([`${SECURITI_OPT_IN_BANNER} .cc-allow`])) return false;
+    return (await dismissed()) ? 'dom:privacytoolsbanner:accept_all' : false;
+  }
+  if (prefs.globalPreference === 'reject_all') {
+    if (!clickFirstVisible([`${SECURITI_OPT_IN_BANNER} .cc-deny`, `${SECURITI_OPT_IN_BANNER} .cc-dismiss`])) return false;
+    return (await dismissed()) ? 'dom:privacytoolsbanner:reject_all' : false;
+  }
+
+  const flowPrefs = normalizeImportedFlowPrefs(prefs);
+  if (!hasVisibleSelector(['.cmp-modal']) && !clickFirstVisible(['#securitiCmpCookiePrefBtn'])) return false;
+  if (!(await waitForAnyVisible(['.cmp-modal .cmp-save-btn'], 4000))) return false;
+
+  for (const toggle of document.querySelectorAll('.cmp-modal input[type="checkbox"][id^="cookieSwitch-"]')) {
+    if (toggle.disabled) continue;
+    const name = toggle.getAttribute('name') || toggle.getAttribute('aria-label') || '';
+    let desired;
+    if (/public|advert|marketing|werb/i.test(name)) desired = wantsAdvertisingCategoryConsent(flowPrefs);
+    else if (/funcional|functional|prefer/i.test(name)) desired = Boolean(flowPrefs.functional);
+    else if (/an[aá]lis|analytic|desempenho|performance|estat/i.test(name)) desired = Boolean(flowPrefs.analytics);
+    else desired = flowPrefs.uncategorized === 'accept';
+    if (toggle.checked !== desired) dispatchNativeClick(toggle);
+    if (toggle.checked !== desired) return false;
+  }
+
+  if (!clickFirstVisible(['.cmp-modal .cmp-save-btn'])) return false;
+  return (await dismissed()) ? 'dom:privacytoolsbanner:custom' : false;
 }
 
 async function executeCookieInformationFlow(cmp, prefs) {
@@ -3376,6 +3434,16 @@ function openOneTrustPreferenceCenter(host = location.hostname, { settingsVisibl
     return { opened: true, scrollPosition };
   }
 
+  // Opening a preference center that is already rendered but offers nothing these
+  // flows can drive (no category row with its toggle, no reject/accept-all button)
+  // can only fail afterwards, and the failed flow left it open and reopened it on
+  // every DOM retry. cwtv.com (2026-12-14, US): OneTrust's tab layout keeps each
+  // toggle outside its data-optanongroupid menu row; the MAIN-world handler saves
+  // the right state there, so leave the page alone.
+  if (oneTrustPreferenceCenterIsUnactionable()) {
+    return { opened: false, scrollPosition: null };
+  }
+
   const opened = clickFirstVisible([
     ...ONETRUST_OPEN_CONTROL_SELECTORS,
   ]) || invokeOneTrustToggleInfoDisplay() || (allowContinue && clickOneTrustContinueToSettings(host));
@@ -3384,6 +3452,18 @@ function openOneTrustPreferenceCenter(host = location.hostname, { settingsVisibl
     opened: Boolean(opened),
     scrollPosition: opened ? scrollPosition : null,
   };
+}
+
+function oneTrustPreferenceCenterIsUnactionable() {
+  const pc = document.querySelector('#onetrust-pc-sdk');
+  if (!pc || !pc.querySelector('[data-optanongroupid]')) return false;
+  if (oneTrustCategoryToggles().length) return false;
+  return !pc.querySelector([
+    '.ot-pc-refuse-all-handler',
+    '#accept-recommended-btn-handler',
+    '#onetrust-reject-all-handler',
+    '#onetrust-accept-btn-handler',
+  ].join(', '));
 }
 
 function scheduleOneTrustPostSaveSettle(host = location.hostname, scrollPosition = null, expectedGroups = null) {
@@ -3582,11 +3662,14 @@ function desiredOneTrustEntryState(entry, prefs) {
     return true;
   }
 
-  if (id === 'C0002' || /performance|analytics|measurement|statistics/i.test(text)) {
+  // Category-label words in other languages: volvocars.com/de (2026-12-14) labels C3
+  // "Funktionale Cookies", which used to fall through to "uncategorized" and was
+  // rejected in custom. Label nouns only, so a row's description text can't misroute it.
+  if (id === 'C0002' || /performance|analytics|measurement|statistics|analyse-cookies|statistik|statistiques|estad[ií]sticas|statistiche|analytische/i.test(text)) {
     return Boolean(prefs.analytics);
   }
 
-  if (id === 'C0003' || /functional|preference|personalization/i.test(text)) {
+  if (id === 'C0003' || /functional|preference|personalization|funktional|fonctionnel|funcional|funzional|functionele/i.test(text)) {
     return Boolean(prefs.functional);
   }
 
