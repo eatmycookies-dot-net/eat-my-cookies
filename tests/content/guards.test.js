@@ -3090,3 +3090,83 @@ describe('main.js — shouldRetryOneTrustAfterReload survives missing elements (
     expect(shouldRetry()).toBe(false);
   });
 });
+
+describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25)', () => {
+  const mainSource = readSource('content/main.js');
+  const apiSource = readSource('content/cmp-api-handler.js');
+  const flow = mainSource.match(/async function handleItau\(prefs, siteOverrides\) \{[\s\S]*?\n\}/)[0];
+
+  it('has a single owner: host-gated flow, with OneTrust blocked in every mode', () => {
+    expect(mainSource).toMatch(/if \(site === 'www\.itau\.com\.br'\) \{\s*return handleItau\(prefs, siteOverrides\);/);
+    expect(apiSource).toMatch(/'www\.itau\.com\.br': \{\s*reject_all: \['OneTrust'\],\s*custom: \['OneTrust'\],\s*accept_all: \['OneTrust'\],/);
+  });
+
+  // Fake of the site's component: a banner, and a dialog without a social-media switch.
+  async function run(prefs, saved = null) {
+    const groups = { C0001: true, C0002: false, C0003: false, C0004: false, C0005: false, ...saved };
+    const state = { banner: !saved, modal: null, reports: [] };
+    const document = { cookie: saved ? 'OptanonAlertBoxClosed=x' : '' };
+    const commit = (next) => {
+      Object.assign(groups, next);
+      document.cookie = 'OptanonAlertBoxClosed=x';
+      state.banner = false;
+      state.modal = null;
+    };
+    const all = (on) => ({ C0002: on, C0003: on, C0004: on, C0005: on });
+    const openModal = () => {
+      const names = { f: ['Cookies de Funcionalidade', 'C0003'], p: ['Cookies de Publicidade', 'C0004'], a: ['Cookies Analíticos', 'C0002'] };
+      const inputs = Object.entries(names).map(([id, [, group]]) => {
+        const input = { id, disabled: false, checked: groups[group], click() { input.checked = !input.checked; } };
+        return input;
+      });
+      state.modal = {
+        querySelectorAll: (selector) => (selector === 'button' ? [
+          { textContent: ' Rejeitar não essenciais ', click: () => commit(all(false)) },
+          { textContent: ' Salvar ', click: () => commit(Object.fromEntries(inputs.map((x) => [names[x.id][1], x.checked]))) },
+        ] : inputs),
+        querySelector: (selector) => ({ textContent: names[selector.match(/for="(\w+)"/)[1]][0] }),
+      };
+    };
+    const shadowRoot = {
+      querySelector(selector) {
+        if (selector.includes('input[type')) return state.modal ? {} : null;
+        if (selector === 'section.cookie-consent-modal') return state.modal;
+        if (selector === 'button.fab-button') return state.banner ? null : { click: openModal };
+        if (!state.banner) return null;
+        if (selector.includes('reject')) return { click: () => commit(all(false)) };
+        if (selector.includes('accept')) return { click: () => commit(all(true)) };
+        return { click: openModal };
+      },
+    };
+    document.querySelector = () => ({ shadowRoot });
+    const context = vm.createContext({
+      document, prefs, setTimeout, CSS: { escape: (x) => x }, isVisible: () => true,
+      reportAction: async (method) => { state.reports.push(method); },
+      evaluateOneTrustConsentGroups: (expected) => (
+        Object.entries(expected).every(([id, on]) => groups[id] === on) ? 'match' : 'mismatch'),
+    });
+    vm.runInContext(`${mainSource.match(/const ITAU_BANNER_PREFIX[^\n]*\nconst ITAU_MODAL_SELECTOR[^\n]*/)[0]}\n${flow}`, context);
+    const handled = await vm.runInContext('handleItau(prefs, {})', context);
+    const on = Object.keys(groups).filter((id) => groups[id] && id !== 'C0001').join(',');
+    return { handled, on, reports: state.reports };
+  }
+
+  const custom = { globalPreference: 'custom', functional: true, analytics: false, advertising: true, ccpaDoNotSell: true, uncategorized: 'accept' };
+
+  it('saves the exact profile in each mode', async () => {
+    expect(await run({ globalPreference: 'reject_all' })).toEqual({ handled: true, on: '', reports: ['site_specific:itau:reject_all'] });
+    expect(await run({ globalPreference: 'accept_all', ccpaDoNotSell: false })).toEqual({ handled: true, on: 'C0002,C0003,C0004,C0005', reports: ['site_specific:itau:accept_all'] });
+    expect(await run({ globalPreference: 'accept_all', ccpaDoNotSell: true })).toEqual({ handled: true, on: 'C0002,C0003', reports: ['site_specific:itau:accept_all'] });
+    expect(await run(custom)).toEqual({ handled: true, on: 'C0003', reports: ['site_specific:itau:custom'] });
+  });
+
+  it('leaves a matching saved choice alone', async () => {
+    expect(await run(custom, { C0003: true })).toEqual({ handled: true, on: 'C0003', reports: [] });
+  });
+
+  it('clears social media when switching away from accept-all', async () => {
+    const accepted = { C0002: true, C0003: true, C0004: true, C0005: true };
+    expect((await run({ globalPreference: 'reject_all' }, accepted)).on).toBe('');
+    expect((await run(custom, accepted)).on).toBe('C0003');
+  });
+});

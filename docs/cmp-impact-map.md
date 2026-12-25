@@ -53,6 +53,7 @@ Fixed in `content/main.js` (the only one of the four duplicated copies of this g
 | `content/latimes-interstitial.js` | latimes.com |
 | `main.js` → `handleGuardian*` | theguardian.com, support.theguardian.com |
 | `main.js` → `handleFT` | ft.com |
+| `main.js` → `handleItau` | itau.com.br (OneTrust blocked for this host in `HOST_RESTRICTIONS`, so this flow is the only owner) |
 | `main.js` → `handleDW` | dw.com, bernstein-sanitarios.pt |
 | `main.js` → `handleEuronews` | euronews.com |
 | `main.js` → `handleLeMonde` | lemonde.fr |

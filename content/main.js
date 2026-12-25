@@ -1412,6 +1412,9 @@ async function handleSiteSpecificFlow(siteOverrides, prefs) {
   if (site === 'github.com') {
     return handleGitHub(prefs, siteOverrides);
   }
+  if (site === 'www.itau.com.br') {
+    return handleItau(prefs, siteOverrides);
+  }
 
   const config = ACCEPT_OR_WARN_SITES[site];
   if (!config) return false;
@@ -3276,6 +3279,98 @@ function githubCategoryValue(normalizedName, prefs, acceptAll) {
   if (normalizedName === 'analytics') return prefs.analytics ? 'accept' : 'reject';
   if (normalizedName === 'socialmedia') return prefs.advertising ? 'accept' : 'reject';
   return prefs.uncategorized === 'accept' ? 'accept' : 'reject';
+}
+
+// itau.com.br (2026-12-25) keeps OneTrust's own banner at display:none and shows its own
+// <itau-cookie-consent-banner> (open shadow root) on top of the OneTrust SDK. Its
+// buttons write the real OptanonConsent groups; writing them through the OneTrust API
+// instead leaves this banner on screen, so OneTrust is blocked for this host in
+// cmp-api-handler.js and this flow is the only owner.
+const ITAU_BANNER_PREFIX = '#itau-cookie-consent-banner';
+const ITAU_MODAL_SELECTOR = 'section.cookie-consent-modal';
+
+async function handleItau(prefs, siteOverrides) {
+  const acceptAll = prefs.globalPreference === 'accept_all' || Boolean(siteOverrides.alwaysAccept);
+  const custom = prefs.globalPreference === 'custom' && !acceptAll;
+  const doNotSell = prefs.ccpaDoNotSell === true && !siteOverrides.alwaysAccept;
+  const wanted = {
+    functional: acceptAll || (custom && Boolean(prefs.functional)),
+    analytics: acceptAll || (custom && Boolean(prefs.analytics)),
+    advertising: (acceptAll || (custom && Boolean(prefs.advertising))) && !doNotSell,
+  };
+  // Social media (C0005) has no switch in the site's dialog: only accept-all turns it on
+  // and only its "Rejeitar" turns it off, so it is checked in that direction only.
+  const socialLeftOn = () => !wanted.advertising && evaluateOneTrustConsentGroups({ C0005: false }) === 'mismatch';
+  const saved = () => /(?:^|;\s*)OptanonAlertBoxClosed=/.test(document.cookie) && !socialLeftOn() &&
+    evaluateOneTrustConsentGroups({
+      C0002: wanted.analytics,
+      C0003: wanted.functional,
+      C0004: wanted.advertising,
+    }) === 'match';
+
+  const find = (selector) => {
+    const el = document.querySelector('itau-cookie-consent-banner')?.shadowRoot?.querySelector(selector);
+    return el && isVisible(el) ? el : null;
+  };
+  const waitUntil = async (check, timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (check()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  };
+  const banner = () => find(`${ITAU_BANNER_PREFIX}-reject-cookies-btn`);
+  // Shown instead of the banner once a choice exists: the site's own reopen button.
+  const reopenButton = () => find('button.fab-button');
+
+  if (!(await waitUntil(() => banner() || reopenButton(), 8000))) return false;
+  // Already recorded and the banner is gone: nothing to do on this page.
+  if (!banner() && saved()) return true;
+
+  const modalButton = (re) => Array.from(find(ITAU_MODAL_SELECTOR)?.querySelectorAll('button') ?? [])
+    .find((btn) => re.test(btn.textContent));
+  const values = Object.values(wanted);
+  if (banner() && values.every(Boolean)) {
+    find(`${ITAU_BANNER_PREFIX}-accept-cookies-btn`)?.click();
+  } else if (banner() && !values.some(Boolean)) {
+    banner().click();
+  } else {
+    const openModal = () => {
+      (find(`${ITAU_BANNER_PREFIX}-manage-cookies-link`) ?? reopenButton())?.click();
+      return waitUntil(() => find(`${ITAU_MODAL_SELECTOR} input[type="checkbox"]`), 4000);
+    };
+    if (!(await openModal())) return false;
+    if (socialLeftOn()) {
+      modalButton(/rejeitar/i)?.click();
+      if (!(await waitUntil(() => !find(ITAU_MODAL_SELECTOR) && !socialLeftOn(), 4000))) return false;
+      if (values.some(Boolean) && !(await openModal())) return false;
+    }
+  }
+  const modal = find(ITAU_MODAL_SELECTOR);
+  if (modal) {
+    for (const input of modal.querySelectorAll('input[type="checkbox"]')) {
+      if (input.disabled) continue;
+      const label = modal.querySelector(`label[for="${CSS.escape(input.id)}"], #${CSS.escape(input.id)}-label`)?.textContent ?? '';
+      const desired = /funcional/i.test(label) ? wanted.functional
+        : /publicid/i.test(label) ? wanted.advertising
+        : /anal[ií]t/i.test(label) ? wanted.analytics
+        : acceptAll || (custom && prefs.uncategorized === 'accept');
+      if (input.checked !== desired) input.click();
+      if (input.checked !== desired) return false;
+    }
+    const save = modalButton(/^\s*salvar\s*$/i);
+    if (!save) return false;
+    save.click();
+  }
+
+  if (!(await waitUntil(() => saved() && !banner() && !find(ITAU_MODAL_SELECTOR), 6000))) return false;
+  const mode = acceptAll ? 'accept_all' : custom ? 'custom' : 'reject_all';
+  await reportAction(
+    siteOverrides.alwaysAccept ? 'site_override:accept_all' : `site_specific:itau:${mode}`,
+    prefs.globalPreference,
+  );
+  return true;
 }
 
 async function handleLeMonde(prefs, siteOverrides) {

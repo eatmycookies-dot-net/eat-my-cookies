@@ -1804,7 +1804,7 @@
       "preference": "custom",
       "handleWaitMs": 9000,
       "requireBannerDismissal": true,
-      "note": "Drift 2026-12-14: moved from Cookiebot to Complianz. EU (VPN) shows the banner and all modes were validated; US traffic gets the banner hidden, so there is nothing to dismiss there.",
+      "note": "Drift 2026-12-14: moved from Cookiebot to Complianz. EU (VPN) shows the banner and all modes were validated; US traffic gets an opt-out banner with only Accept, which custom and reject leave open, so a run without the VPN fails (2026-12-25).",
       "categoryPreferences": {
         "functional": true,
         "analytics": false,
@@ -3199,26 +3199,33 @@
       ]
     },
     {
-      "name": "Itau (BR/OneTrust)",
+      "name": "Itau (BR/Itau banner over OneTrust)",
       "url": "https://www.itau.com.br/",
       "region": "BR",
       "locale": "pt-BR",
       "acceptLanguage": "pt-BR,pt;q=0.9,en;q=0.8",
       "cmp": "OneTrust",
-      "tier": "dom",
-      "preference": "reject_all",
+      "tier": "site-specific",
+      "preference": "custom",
       "allowDirectDomValidation": true,
       "allowTrustedClickFallback": true,
       "handleWaitMs": 10000,
       "requireBannerDismissal": true,
       "bannerSelectors": [
-        "#onetrust-banner-sdk",
-        "#onetrust-consent-sdk"
+        "#itau-cookie-consent-banner-reject-cookies-btn"
       ],
       "consentSelectors": [
-        "#onetrust-reject-all-handler",
-        "#onetrust-pc-btn-handler"
-      ]
+        "#itau-cookie-consent-banner-reject-cookies-btn",
+        "#itau-cookie-consent-banner-manage-cookies-link"
+      ],
+      "note": "2026-12-25: OneTrust's own banner is display:none; visitors see <itau-cookie-consent-banner> (open shadow root). The old #onetrust-* selectors passed while the real banner stayed up. Run with --headed: the site does not show the banner to headless Chromium, so a headless run is skipped.",
+      "categoryPreferences": {
+        "functional": true,
+        "analytics": false,
+        "advertising": false,
+        "ccpaDoNotSell": true,
+        "uncategorized": "reject"
+      }
     },
     {
       "name": "RBC Royal Bank (CA/OneTrust Accept)",

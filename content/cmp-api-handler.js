@@ -1328,6 +1328,12 @@
       custom: ['Didomi'],
       accept_all: ['Didomi'],
     },
+    // Itaú shows its own banner over a hidden OneTrust one; see handleItau in main.js.
+    'www.itau.com.br': {
+      reject_all: ['OneTrust'],
+      custom: ['OneTrust'],
+      accept_all: ['OneTrust'],
+    },
     'www.lemonde.fr': {
       reject_all: ['OneTrust', '_iub'],
       custom: ['OneTrust', '_iub'],
