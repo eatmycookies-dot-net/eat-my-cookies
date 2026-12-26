@@ -78,7 +78,7 @@ Use this to understand which sites share the same code path and will behave simi
 | `fifa.com` | US/global | GDPR banner + hidden preference center | Targeted custom-mode e2e added June 20, 2026. The homepage can show a simple top-level OneTrust shell while the full category PC remains hidden in the DOM. |
 | `kpmg.com` | US/global | GDPR banner + PC2 preference center | Targeted custom-mode e2e added June 24, 2026. The PC footer exposes both `Submit All Preferences` and `Agree & Proceed`; generic save selection must choose the submit/preferences button and treat agree/proceed as accept-style text. KPMG can also reopen the PC after consent is written, so the shared post-save settle watcher must close or visually hide stale OneTrust surfaces after save. |
 | `cnbc.com` | US | CCPA settings flow | Validated May 12, 2026 in headed Chromium e2e for `reject_all` and `accept_all + ccpaDoNotSell=true`. Important behavioral note: the top-level banner often shows `Continue`, but that button only dismisses the shell. The real opt-out path is the visible `Your Privacy Choices` opener into the OneTrust privacy center. |
-| `volvocars.com` (`/de/`, `/us/`) | DE / US | GDPR banner; German category labels | December 14, 2026: the old `/en/` test URL was a 404. DE labels C3 "Funktionale Cookies", which the English-only category regex used to send to "uncategorized" (rejected in custom). `desiredOneTrustEntryState` (both worlds) now also matches label nouns in other languages (`funktional`, `fonctionnel`, `funcional`, `funzional`, `functionele`, plus `analyse-cookies`, `statistik`, `statistiques`, `estadísticas`, `statistiche`, `analytische`). This is shared: retest the full OneTrust set. |
+| `volvocars.com` (`/de/`, `/us/`) | DE / US | GDPR banner; German category labels | December 14, 2026: the old `/en/` test URL was a 404. DE labels C3 "Funktionale Cookies", which the English-only category regex used to send to "uncategorized" (rejected in custom). `desiredOneTrustEntryState` (both worlds) now matches labels in every supported banner language; see "OneTrust category matching" below. This is shared: retest the full OneTrust set. |
 | `nbcnews.com` | US | CCPA settings flow | Validated May 13, 2026 in headed Chromium e2e for `reject_all + ccpaDoNotSell=true` and `accept_all + ccpaDoNotSell=true`. Important behavioral note: unlike CNBC, NBC News should use the visible `Your Privacy Choices` entry into the OneTrust privacy center without the CNBC-specific reload-on-save path. |
 | `cwtv.com` | US only | No banner; footer-only tab-layout PC with `SSPD_BG` | Added December 14, 2026. The footer reopen hook is a bare `<li class="ot-sdk-show-settings">`, and the tab layout puts each toggle outside its menu row, so `oneTrustCategoryToggles()` finds no rows. `openOneTrustPreferenceCenter` now returns early when `oneTrustPreferenceCenterIsUnactionable()` (a populated PC with no category rows and no reject/accept/allow-all button): opening it could only fight the MAIN-world save. Treating the input as its own row was tried and reverted, because the DOM and MAIN-world writes then fought each other (interactionCount 15, every group on). Generic changes that ship with it: the manual-open guard now counts OneTrust reopen hooks (`.ot-sdk-show-settings`, `#ot-sdk-btn`, `.optanon-show-settings`) on any element as a manual open, and `runDOMHandler`'s `checkOnce` stands down once a manual open is recorded. That second change stops the DOM watcher from auto-saving a PC the user opened themselves on the reload after a save. Retest: the full OneTrust set, both with and without VPN. |
 | `schwab.com`, `client.schwab.com` | US | CCPA settings flow + logged-in client surfaces | Validated May 28, 2026 in live manual browser sessions. `www.schwab.com` resource pages use a OneTrust privacy-choice modal with the `SPD_BG` toggle. `client.schwab.com` also matters to OneTrust/ConsentManager changes because false-positive generic automation previously redirected the logged-in account summary page into `/secured/agreements*`. |
@@ -378,6 +378,7 @@ What matters:
 | Site | Region | Special notes |
 |------|--------|--------------|
 | `qualityminds.com` | US/global | Single-site e2e passes June 6, 2026 with and without VPN. `Accept`, `Deny`, and `Custom` are now covered through the visible `View preferences` flow. |
+| `allroundautomations.com` | US (opt-out) / EU (opt-in) | US visitors get an opt-out banner with only `Accept` visible. `applyComplianzAcceptOnlyOptOut` uses the banner's own hidden Deny, category and Save controls, only when no decline or preferences control is visible. Applies to any Complianz site with that layout. |
 
 ### Pandectes
 **Handler files:** `dom-handler.js` + `rules/cmps.json`
@@ -558,7 +559,7 @@ Fixed by adding `#cookie-law-info-bar` / `.wt-cli-cookie-bar-container` / `#cliS
 
 ### cookiesjsr
 
-> December 14, 2026: `tim.com.br` loads cookiesjsr assets, but the banner it renders is Securiti's opt-in `cc-window`, handled by `executeSecuritiOptInBannerFlow` (`dom-handler.js`, reached from the `privacytoolsbanner` rule). In opt-in mode `.cc-dismiss` DECLINES; the americanas.com.br info-type banner the rule was written for, where dismiss only acknowledges, is untouched because the flow only runs when `.cc-type-opt-in` is visible.
+> December 14, 2026: `tim.com.br` loads cookiesjsr assets, but the banner it renders is Securiti's opt-in `cc-window`, handled by `executeSecuritiOptInBannerFlow` (`dom-handler.js`, reached from the `privacytoolsbanner` rule). In opt-in mode `.cc-dismiss` DECLINES; the americanas.com.br info-type banner the rule was written for, where dismiss only acknowledges, is untouched because the flow only runs when `.cc-type-opt-in` is visible. The same markup comes from the open-source cookieconsent library, where a stored "dismiss" counts as consent, so `.cc-dismiss` is clicked to decline only when Securiti's `#securitiCmpCookiePrefBtn` is present (December 25, 2026).
 **Handler files:** `dom-handler.js` + `rules/cmps.json`
 
 | Site | Region | Special notes |
@@ -713,6 +714,16 @@ opener stops it before OneTrust renders the user-requested preference center. Fo
 show the saved choices and remain interactive; it must never trigger a second dismissal pass.
 
 ---
+
+## OneTrust category matching (December 25, 2026)
+
+`oneTrustCategoryKind()` decides which user preference controls a OneTrust category. It exists in both `dom-handler.js` and `cmp-api-handler.js`; keep the copies in sync. Order: `_BG` privacy-choice groups (do-not-sell), then the standard ids `C0001`-`C0005`, then the category's own label, and only then the full row text.
+
+- **Why not the row text first:** it includes the description. Live, "Advertising" on rbcroyalbank.com and "Social media" on thomsonreuters.com were filed as analytics, so allowing analytics also allowed them.
+- **Why so many languages:** an unrecognized label follows the user's "uncategorized" choice. With that set to accept, "Werbe-Cookies" or "Cookies de publicidad" on a site with custom ids was accepted while advertising was off.
+- A label naming two purposes needs the stricter one (advertising).
+
+This reaches every OneTrust site in every mode. Retest the full OneTrust set, with and without VPN.
 
 ## CMP family drift detection (added August 8, 2026)
 

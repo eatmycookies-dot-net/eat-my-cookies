@@ -3324,12 +3324,17 @@ async function handleItau(prefs, siteOverrides) {
   // Shown instead of the banner once a choice exists: the site's own reopen button.
   const reopenButton = () => find('button.fab-button');
 
-  if (!(await waitUntil(() => banner() || reopenButton(), 8000))) return false;
+  if (!(await waitUntil(() => banner() || reopenButton(), 15000))) return false;
   // Already recorded and the banner is gone: nothing to do on this page.
   if (!banner() && saved()) return true;
 
-  const modalButton = (re) => Array.from(find(ITAU_MODAL_SELECTOR)?.querySelectorAll('button') ?? [])
-    .find((btn) => re.test(btn.textContent));
+  // Matched by structure, not text: through a VPN the site's translations can fail to
+  // load, leaving the dialog's headings and buttons blank.
+  const modalButton = (selector) => find(ITAU_MODAL_SELECTOR)?.querySelector(selector) ?? null;
+  const giveUp = () => {
+    modalButton('button.ids-icon-button')?.click();
+    return false;
+  };
   const values = Object.values(wanted);
   if (banner() && values.every(Boolean)) {
     find(`${ITAU_BANNER_PREFIX}-accept-cookies-btn`)?.click();
@@ -3342,8 +3347,8 @@ async function handleItau(prefs, siteOverrides) {
     };
     if (!(await openModal())) return false;
     if (socialLeftOn()) {
-      modalButton(/rejeitar/i)?.click();
-      if (!(await waitUntil(() => !find(ITAU_MODAL_SELECTOR) && !socialLeftOn(), 4000))) return false;
+      modalButton('button.ids-main-button--secondary')?.click();
+      if (!(await waitUntil(() => !find(ITAU_MODAL_SELECTOR) && !socialLeftOn(), 4000))) return giveUp();
       if (values.some(Boolean) && !(await openModal())) return false;
     }
   }
@@ -3351,20 +3356,20 @@ async function handleItau(prefs, siteOverrides) {
   if (modal) {
     for (const input of modal.querySelectorAll('input[type="checkbox"]')) {
       if (input.disabled) continue;
-      const label = modal.querySelector(`label[for="${CSS.escape(input.id)}"], #${CSS.escape(input.id)}-label`)?.textContent ?? '';
-      const desired = /funcional/i.test(label) ? wanted.functional
-        : /publicid/i.test(label) ? wanted.advertising
-        : /anal[ií]t/i.test(label) ? wanted.analytics
+      const group = input.getAttribute('formcontrolname');
+      const desired = group === 'C0003' ? wanted.functional
+        : group === 'C0004' || group === 'C0005' ? wanted.advertising
+        : group === 'C0002' ? wanted.analytics
         : acceptAll || (custom && prefs.uncategorized === 'accept');
       if (input.checked !== desired) input.click();
-      if (input.checked !== desired) return false;
+      if (input.checked !== desired) return giveUp();
     }
-    const save = modalButton(/^\s*salvar\s*$/i);
-    if (!save) return false;
+    const save = modalButton('button.ids-main-button:not(.ids-main-button--secondary)');
+    if (!save) return giveUp();
     save.click();
   }
 
-  if (!(await waitUntil(() => saved() && !banner() && !find(ITAU_MODAL_SELECTOR), 6000))) return false;
+  if (!(await waitUntil(() => saved() && !banner() && !find(ITAU_MODAL_SELECTOR), 6000))) return giveUp();
   const mode = acceptAll ? 'accept_all' : custom ? 'custom' : 'reject_all';
   await reportAction(
     siteOverrides.alwaysAccept ? 'site_override:accept_all' : `site_specific:itau:${mode}`,

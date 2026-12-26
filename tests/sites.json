@@ -1804,7 +1804,7 @@
       "preference": "custom",
       "handleWaitMs": 9000,
       "requireBannerDismissal": true,
-      "note": "Drift 2026-12-14: moved from Cookiebot to Complianz. EU (VPN) shows the banner and all modes were validated; US traffic gets an opt-out banner with only Accept, which custom and reject leave open, so a run without the VPN fails (2026-12-25).",
+      "note": "Drift 2026-12-14: moved from Cookiebot to Complianz. EU (VPN) shows the banner and all modes were validated; US traffic gets an opt-out banner with only Accept, handled through the banner's own hidden Deny/Save controls (2026-12-25).",
       "categoryPreferences": {
         "functional": true,
         "analytics": false,

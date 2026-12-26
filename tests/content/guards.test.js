@@ -1525,7 +1525,7 @@ describe('cmp-api-handler.js — guardian sourcepoint api path', () => {
   it('treats _BG privacy-choice groups as CCPA controls before label-based category mapping', () => {
     expect(source).toContain('// Privacy-choice `_BG` groups are semantic opt-out controls even when the');
     const ccpaIdx = source.indexOf('if (isOneTrustCcpaEntry(entry)) {');
-    const targetingIdx = source.indexOf('/targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)');
+    const targetingIdx = source.indexOf('switch (oneTrustCategoryKind(entry)) {');
     expect(ccpaIdx).toBeGreaterThan(-1);
     expect(targetingIdx).toBeGreaterThan(ccpaIdx);
   });
@@ -2039,7 +2039,7 @@ describe('dom-handler.js — BBC onetrust save guard', () => {
   it('treats DOM _BG privacy-choice groups as CCPA controls before label-based category mapping', () => {
     expect(source).toContain('// Privacy-choice `_BG` groups are semantic opt-out controls even when the');
     const ccpaIdx = source.indexOf('if (isOneTrustCcpaEntry(entry)) {');
-    const targetingIdx = source.indexOf('/targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)');
+    const targetingIdx = source.indexOf('switch (oneTrustCategoryKind(entry)) {');
     expect(ccpaIdx).toBeGreaterThan(-1);
     expect(targetingIdx).toBeGreaterThan(ccpaIdx);
   });
@@ -3039,12 +3039,6 @@ describe('2026-12-14 fixes — cwtv.com, lush.com, volvocars.com', () => {
     expect(domSource).toMatch(/if \(cmp\.id === 'privacytoolsbanner'\) \{\s*const securitiResult = await executeSecuritiOptInBannerFlow\(cmp, prefs\);/);
     expect(domSource).toContain("clickFirstVisible(['.cmp-modal .cmp-save-btn'])");
   });
-
-  it('matches non-English OneTrust functional labels in both worlds (volvocars.com/de)', () => {
-    for (const source of [domSource, apiSource]) {
-      expect(source).toContain('/functional|preference|personalization|funktional|fonctionnel|funcional|funzional|functionele/i');
-    }
-  });
 });
 
 describe('main.js — shouldRetryOneTrustAfterReload survives missing elements (cwtv.com, 2026-12-25)', () => {
@@ -3102,7 +3096,7 @@ describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25
   });
 
   // Fake of the site's component: a banner, and a dialog without a social-media switch.
-  async function run(prefs, saved = null) {
+  async function run(prefs, saved = null, saveWorks = true) {
     const groups = { C0001: true, C0002: false, C0003: false, C0004: false, C0005: false, ...saved };
     const state = { banner: !saved, modal: null, reports: [] };
     const document = { cookie: saved ? 'OptanonAlertBoxClosed=x' : '' };
@@ -3114,18 +3108,18 @@ describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25
     };
     const all = (on) => ({ C0002: on, C0003: on, C0004: on, C0005: on });
     const openModal = () => {
-      const names = { f: ['Cookies de Funcionalidade', 'C0003'], p: ['Cookies de Publicidade', 'C0004'], a: ['Cookies Analíticos', 'C0002'] };
-      const inputs = Object.entries(names).map(([id, [, group]]) => {
-        const input = { id, disabled: false, checked: groups[group], click() { input.checked = !input.checked; } };
+      // No text anywhere: that is what the site renders when its translations fail to load.
+      const inputs = ['C0003', 'C0004', 'C0002'].map((group) => {
+        const input = { group, disabled: false, checked: groups[group], getAttribute: () => group, click() { input.checked = !input.checked; } };
         return input;
       });
-      state.modal = {
-        querySelectorAll: (selector) => (selector === 'button' ? [
-          { textContent: ' Rejeitar não essenciais ', click: () => commit(all(false)) },
-          { textContent: ' Salvar ', click: () => commit(Object.fromEntries(inputs.map((x) => [names[x.id][1], x.checked]))) },
-        ] : inputs),
-        querySelector: (selector) => ({ textContent: names[selector.match(/for="(\w+)"/)[1]][0] }),
+      const buttons = {
+        'button.ids-main-button--secondary': { click: () => commit(all(false)) },
+        'button.ids-main-button:not(.ids-main-button--secondary)': saveWorks
+          ? { click: () => commit(Object.fromEntries(inputs.map((x) => [x.group, x.checked]))) } : null,
+        'button.ids-icon-button': { click: () => { state.modal = null; } },
       };
+      state.modal = { querySelectorAll: () => inputs, querySelector: (selector) => buttons[selector] };
     };
     const shadowRoot = {
       querySelector(selector) {
@@ -3148,7 +3142,7 @@ describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25
     vm.runInContext(`${mainSource.match(/const ITAU_BANNER_PREFIX[^\n]*\nconst ITAU_MODAL_SELECTOR[^\n]*/)[0]}\n${flow}`, context);
     const handled = await vm.runInContext('handleItau(prefs, {})', context);
     const on = Object.keys(groups).filter((id) => groups[id] && id !== 'C0001').join(',');
-    return { handled, on, reports: state.reports };
+    return { handled, on, reports: state.reports, ...(saveWorks ? {} : { dialogOpen: Boolean(state.modal) }) };
   }
 
   const custom = { globalPreference: 'custom', functional: true, analytics: false, advertising: true, ccpaDoNotSell: true, uncategorized: 'accept' };
@@ -3160,6 +3154,10 @@ describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25
     expect(await run(custom)).toEqual({ handled: true, on: 'C0003', reports: ['site_specific:itau:custom'] });
   });
 
+  it('closes the dialog and reports nothing when it cannot save', async () => {
+    expect(await run(custom, null, false)).toEqual({ handled: false, on: '', reports: [], dialogOpen: false });
+  });
+
   it('leaves a matching saved choice alone', async () => {
     expect(await run(custom, { C0003: true })).toEqual({ handled: true, on: 'C0003', reports: [] });
   });
@@ -3168,5 +3166,119 @@ describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25
     const accepted = { C0002: true, C0003: true, C0004: true, C0005: true };
     expect((await run({ globalPreference: 'reject_all' }, accepted)).on).toBe('');
     expect((await run(custom, accepted)).on).toBe('C0003');
+  });
+});
+
+describe('OneTrust category matching — id, then label, then description (2026-12-25)', () => {
+  function matcher(file) {
+    const source = readSource(file);
+    const pick = (re) => source.match(re)[0];
+    const fn = (name) => pick(new RegExp(`( *)function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\1\\}`));
+    const code = [
+      ...['ONETRUST_CCPA_TEXT_RE', 'ONETRUST_CCPA_GROUP_ID_RE', 'ONETRUST_NECESSARY_RE', 'ONETRUST_ADVERTISING_RE', 'ONETRUST_ANALYTICS_RE', 'ONETRUST_FUNCTIONAL_RE']
+        .map((name) => pick(new RegExp(`const ${name} = .*;`))),
+      pick(/const ONETRUST_STANDARD_CATEGORY_KINDS = \{[\s\S]*?\};/),
+      fn('isOneTrustCcpaEntry'), fn('oneTrustCategoryKind'), fn('desiredOneTrustEntryState'),
+    ].join('\n');
+    const context = vm.createContext({});
+    vm.runInContext(code, context);
+    return (entry, prefs) => {
+      Object.assign(context, { entry, prefs });
+      return vm.runInContext('desiredOneTrustEntryState(entry, prefs)', context);
+    };
+  }
+  // Uncategorized = accept is the dangerous setting: anything unrecognized gets accepted.
+  const base = { functional: false, analytics: false, advertising: false, ccpaDoNotSell: false, uncategorized: 'accept' };
+  const only = (key) => ({ ...base, [key]: true, uncategorized: 'reject' });
+  const row = (label, id = '7') => ({ id, label, text: label });
+
+  for (const file of ['content/dom-handler.js', 'content/cmp-api-handler.js']) {
+    describe(file, () => {
+      const desired = matcher(file);
+
+      it('never accepts an advertising category through "uncategorized", in any banner language', () => {
+        for (const label of ['Marketing Cookies', 'Werbe-Cookies', 'Social-Media-Cookies, Werbung', 'Cookies de publicité ciblée', 'Cookies publicitaires', 'Cookies de réseaux sociaux', 'Cookies de publicidad', 'Cookies dirigidas', 'Cookies de publicidade', 'Cookies das redes sociais', 'Cookie pubblicitari', 'Cookie di profilazione', 'Advertentiecookies']) {
+          expect([label, desired(row(label), base)]).toEqual([label, false]);
+          expect([label, desired(row(label), only('advertising'))]).toEqual([label, true]);
+        }
+      });
+
+      it('maps analytics and functional labels to their own preference', () => {
+        for (const label of ['Leistungs-Cookies', 'Cookies de rendimiento', 'Cookies de desempenho', 'Cookies Analíticos', 'Cookies analytiques', 'Analyse-Cookies', 'Performance Cookies']) {
+          expect([label, desired(row(label), only('analytics'))]).toEqual([label, true]);
+        }
+        for (const label of ['Funktionale Cookies', 'Cookies de fonctionnalité', 'Cookies funcionales', 'Cookies de funcionalidade', 'Cookie funzionali', 'Functional Cookies']) {
+          expect([label, desired(row(label), only('functional'))]).toEqual([label, true]);
+        }
+      });
+
+      it('does not let the description override the id or the label', () => {
+        const text = 'Targeting Cookies. They remember your preferences, improve functionality and are not strictly necessary.';
+        for (const id of ['C0004', '4']) {
+          expect(desired({ id, label: 'Targeting Cookies', text }, only('functional'))).toBe(false);
+        }
+        expect(desired({ id: '9', label: 'Non-essential cookies', text: 'Non-essential cookies' }, only('functional'))).toBe(false);
+      });
+
+      it('keeps privacy-choice _BG groups on the do-not-sell preference, ahead of any label', () => {
+        const entry = { id: 'SSPD_BG', label: 'Targeting', text: 'Targeting' };
+        expect(desired(entry, { ...only('advertising'), ccpaDoNotSell: true })).toBe(false);
+        expect(desired(entry, base)).toBe(true);
+      });
+
+      it('leaves locked categories on and falls back to the row text without a label', () => {
+        expect(desired({ id: '1', label: 'Essential', text: 'Essential Always Active' }, only('functional'))).toBe(true);
+        expect(desired({ id: '4', text: 'Targeting cookies' }, base)).toBe(false);
+      });
+    });
+  }
+});
+
+describe('Decline controls that must not record consent (2026-12-25)', () => {
+  const source = readSource('content/dom-handler.js');
+
+  it('waits for the Securiti banner to fade in before clicking it', () => {
+    const flow = source.match(/async function executeSecuritiOptInBannerFlow[\s\S]*?\n\}/)[0];
+    expect(flow.indexOf('await waitForSecuritiBannerFade();')).toBeGreaterThan(-1);
+    expect(flow.indexOf('await waitForSecuritiBannerFade();')).toBeLessThan(flow.indexOf('clickFirstVisible'));
+  });
+
+  it('clicks "dismiss" to decline only on Securiti banners', () => {
+    expect(source).toContain("if (document.querySelector('#securitiCmpCookiePrefBtn')) declineSelectors.push(`${SECURITI_OPT_IN_BANNER} .cc-dismiss`);");
+    expect(source).toContain('const declineSelectors = [`${SECURITI_OPT_IN_BANNER} .cc-deny`];');
+  });
+
+  function runComplianz(prefs, { visible = [] } = {}) {
+    const el = (name, extra = {}) => ({ name, visible: visible.includes(name), clicks: 0, ...extra });
+    const inputs = Object.fromEntries(['preferences', 'statistics', 'marketing'].map((name) => [name, el(name, { checked: true })]));
+    const deny = el('deny');
+    const save = el('save');
+    const banner = {
+      visible: true,
+      querySelectorAll: () => [deny, save],
+      querySelector: (selector) => (selector.includes('deny') ? deny
+        : selector.includes('save') ? save
+        : inputs[selector.match(/cmplz-(\w+)$/)[1]]),
+    };
+    const context = vm.createContext({
+      prefs, document: { querySelectorAll: () => [banner] }, isVisible: (x) => x.visible,
+      dispatchNativeClick: (x) => { x.clicks += 1; if ('checked' in x) x.checked = !x.checked; return true; },
+    });
+    const fn = (name) => source.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`))[0];
+    const used = vm.runInContext(`${fn('normalizeImportedFlowPrefs')}\n${fn('applyComplianzAcceptOnlyOptOut')}\napplyComplianzAcceptOnlyOptOut(prefs)`, context);
+    return { used, deny: deny.clicks, save: save.clicks, on: Object.keys(inputs).filter((k) => inputs[k].checked).join(',') };
+  }
+
+  it('declines through the hidden controls of an accept-only Complianz opt-out banner', () => {
+    expect(runComplianz({ globalPreference: 'reject_all' })).toMatchObject({ used: true, deny: 1, save: 0 });
+    expect(runComplianz({ globalPreference: 'custom', functional: true, analytics: false, advertising: true, ccpaDoNotSell: true, uncategorized: 'reject' }))
+      .toEqual({ used: true, deny: 0, save: 1, on: 'preferences' });
+    expect(runComplianz({ globalPreference: 'accept_all', ccpaDoNotSell: true }))
+      .toEqual({ used: true, deny: 0, save: 1, on: 'preferences,statistics' });
+  });
+
+  it('leaves plain accept, and banners with a visible choice, to the normal flow', () => {
+    expect(runComplianz({ globalPreference: 'accept_all', ccpaDoNotSell: false }).used).toBe(false);
+    expect(runComplianz({ globalPreference: 'reject_all' }, { visible: ['deny'] }).used).toBe(false);
   });
 });

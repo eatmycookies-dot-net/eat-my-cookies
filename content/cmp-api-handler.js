@@ -8,6 +8,18 @@
   const EXPLICIT_ONETRUST_CONTROL_HOSTS = new Set(['www.bbc.com']);
   const ONETRUST_CCPA_TEXT_RE = /\b(do not sell|do not share|sale of personal data|share of personal data)\b/i;
   const ONETRUST_CCPA_GROUP_ID_RE = /^[A-Z]+_BG$/;
+  // Categories are identified by OneTrust's standard ids first, then by the category's own
+  // label, and only then by the whole row. The row also contains the description, and words
+  // there ("remembers your preferences") used to file an advertising category as functional.
+  // Unrecognized labels fall to the user's "uncategorized" choice, so advertising labels must
+  // be known in every banner language we support. Keep in sync with the copy in dom-handler.js.
+  const ONETRUST_STANDARD_CATEGORY_KINDS = {
+    C0001: 'necessary', C0002: 'analytics', C0003: 'functional', C0004: 'advertising', C0005: 'advertising',
+  };
+  const ONETRUST_NECESSARY_RE = /(?<!\b(?:not|non|no|nicht|n[aã]o|niet)[\s-]+)(?:strictly necessary|necessary cookies|essential cookies|required cookies|(?:unbedingt|zwingend) erforderlich|notwendige? cookies|strictement n[eé]cessaires|estrictamente necesarias|estritamente necess[aá]ri|strettamente necessari|strikt noodzakelijk)/i;
+  const ONETRUST_ADVERTISING_RE = /targeting|advertis|marketing|social media|sale of personal data|share of personal data|werbe|werbung|soziale (?:medien|netzwerke)|publicit|cibl(?:age|[eé])|r[eé]seaux sociaux|publicid|dirigid[ao]s|redes socia(?:les|is)|pubblicit|profilazione|advertentie|reclame|sociale media/i;
+  const ONETRUST_ANALYTICS_RE = /performance|analytics|measurement|statisti|estad[ií]stic|estat[ií]stic|analyse|analytisch|analyti[qk]|anal[ií]tic|leistung|rendimiento|desempenho|prestazion|prestatie|mesure d['’]audience/i;
+  const ONETRUST_FUNCTIONAL_RE = /functional|preference|personali[sz]ation|funktional|funktionell|fonctionn|funcional|funzional|functionele/i;
   // Distinct method name so the ISOLATED world can report ONLY this path (see main.js).
   const ONETRUST_RESYNC_METHOD = 'cmp_api:OneTrust:resync';
   // CNBC exposes a visible top-level OneTrust banner that reloads on save.
@@ -3627,41 +3639,51 @@
   function desiredOneTrustToggleState(toggle, prefs) {
     return desiredOneTrustEntryState({
       id: toggle?.id?.replace(/^ot-group-id-/, '') ?? '',
+      label: oneTrustCategoryLabel(toggle?.id?.replace(/^ot-group-id-/, '') ?? '', null),
       text: oneTrustToggleText(toggle),
     }, prefs);
   }
 
-  function desiredOneTrustEntryState(entry, prefs) {
-    const id = entry?.id ?? '';
+  function oneTrustCategoryKind(entry) {
     const text = entry?.text ?? '';
+    const standard = ONETRUST_STANDARD_CATEGORY_KINDS[entry?.id ?? ''];
+    if (standard === 'necessary' || /always active/i.test(text)) return 'necessary';
+    if (standard) return standard;
 
+    // A label naming two purposes ("Analytics and Advertising") needs the stricter consent.
+    const label = entry?.label ?? '';
+    if (ONETRUST_NECESSARY_RE.test(label)) return 'necessary';
+    if (ONETRUST_ADVERTISING_RE.test(label)) return 'advertising';
+    if (ONETRUST_ANALYTICS_RE.test(label)) return 'analytics';
+    if (ONETRUST_FUNCTIONAL_RE.test(label)) return 'functional';
+
+    if (ONETRUST_NECESSARY_RE.test(text)) return 'necessary';
+    if (ONETRUST_ANALYTICS_RE.test(text)) return 'analytics';
+    if (ONETRUST_FUNCTIONAL_RE.test(text)) return 'functional';
+    if (ONETRUST_ADVERTISING_RE.test(text)) return 'advertising';
+    return null;
+  }
+
+  function oneTrustCategoryLabel(id, row) {
+    const header = document.getElementById(`ot-header-id-${id}`) ??
+      row?.querySelector?.('.ot-cat-header, .category-header, h3, h4, h5');
+    const label = header?.textContent || document.getElementById(`ot-group-id-${id}`)?.getAttribute('aria-label') || '';
+    return label.replace(/\s+/g, ' ').trim();
+  }
+
+  function desiredOneTrustEntryState(entry, prefs) {
     // Privacy-choice `_BG` groups are semantic opt-out controls even when the
     // visible label looks like a targeting/advertising category.
     if (isOneTrustCcpaEntry(entry)) {
       return prefs.ccpaDoNotSell === false;
     }
 
-    if (id === 'C0001' || /strictly necessary|necessary cookies|essential cookies|required cookies|always active/i.test(text)) {
-      return true;
-    }
-
-    // Category-label words in other languages: volvocars.com/de (2026-12-14) labels C3
-    // "Funktionale Cookies", which used to fall through to "uncategorized" and was
-    // rejected in custom. Label nouns only, so a row's description text can't misroute it.
-    if (id === 'C0002' || /performance|analytics|measurement|statistics|analyse-cookies|statistik|statistiques|estad[ií]sticas|statistiche|analytische/i.test(text)) {
-      return Boolean(prefs.analytics);
-    }
-
-    if (id === 'C0003' || /functional|preference|personalization|funktional|fonctionnel|funcional|funzional|functionele/i.test(text)) {
-      return Boolean(prefs.functional);
-    }
-
-    if (
-      id === 'C0004' ||
-      id === 'C0005' ||
-      /targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)
-    ) {
-      return Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+    switch (oneTrustCategoryKind(entry)) {
+      case 'necessary': return true;
+      case 'analytics': return Boolean(prefs.analytics);
+      case 'functional': return Boolean(prefs.functional);
+      case 'advertising': return Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+      default:
     }
 
     if (prefs.uncategorized === 'accept') return true;
@@ -3690,7 +3712,7 @@
       const text = row.textContent?.replace(/\s+/g, ' ').trim() ?? '';
       const prev = entries.get(id);
       if (!prev || text.length > prev.text.length) {
-        entries.set(id, { id, text });
+        entries.set(id, { id, label: oneTrustCategoryLabel(id, row), text });
       }
     }
     return Array.from(entries.values());
