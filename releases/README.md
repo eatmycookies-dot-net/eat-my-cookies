@@ -6,6 +6,32 @@ Project message for release context:
 
 Cookie banners are annoying. Eat My Cookies is a free Chrome extension that handles them based on user preferences, so people don't have to fix them site by site. No backend, no tracking, no ads.
 
+## v1.4.1
+
+A bug-fix release. No new permissions.
+
+### Your choice is saved more accurately
+
+- **Advertising cookies could be allowed in Custom mode.** On some OneTrust sites, an advertising or social media category was filed as analytics, functional or uncategorized because of words in its description, or because its label was not in English. Categories are now matched by their standard ID first, then by their label, in all the languages the extension supports.
+- **Declining could count as agreeing.** One banner style is shared by two consent tools, and its "dismiss" button declines in one but counts as consent in the other. The extension now uses that button to decline only where it really declines.
+- **Parallel updates no longer overwrite each other.** Counts and per-site settings could be lost when several tabs or frames reported at the same moment.
+
+### Sites fixed
+
+- **itau.com.br:** the bank's own cookie banner is now handled in every mode.
+- **tim.com.br:** Reject and Custom now save and close the banner.
+- **allroundautomations.com:** US visitors only see an "Accept" button. Custom and Reject now save your real choice.
+- **ft.com:** US visitors' "Do Not Sell" setting is applied, and the settings window no longer stays open.
+- **cwtv.com, fellowproducts.com:** the preferences window no longer stays open after your choice is saved.
+- **volvocars.com:** German category names are recognized, so Custom keeps functional cookies when you allow them.
+- **Shopify stores:** fixed a timing conflict when a store uses more than one consent tool.
+- **20minutes.fr:** refusing leads to a subscription page, so the extension now leaves that choice to you instead of retrying.
+
+### Privacy and performance
+
+- New "Clear site history" button in Settings. It makes the extension forget which sites it handled, and keeps your totals.
+- Less work on pages and embedded frames that have no cookie banner.
+
 ## v1.4.0
 
 ### OneTrust — custom and "accept all except do-not-sell" were being saved wrong, and re-applied on every page
@@ -631,6 +657,6 @@ Reviewer notes:
 - `tabs`: used to refresh or update the current tab after a user-triggered settings or site action.
 - `contextMenus`: used for right-click controls such as opening the popup or disabling the extension on a site.
 - `storage`: used for preferences, site exceptions, and local stats.
-- `browsingData`: used only for user-triggered cleanup of site-specific cookies and storage when clearing or removing a site override.
+- `browsingData`: used only when the user removes a site exception (or clears all of them), to delete that site's cookies and storage. This erases the consent choice the exception left behind (for example an "Always accept" choice) so the user's current preference is applied on the next visit, instead of the old choice silently staying in force. It never runs automatically or during normal browsing.
 
 - Update this file with a short human summary whenever a release zip is created.

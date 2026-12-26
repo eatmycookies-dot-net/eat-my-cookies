@@ -16,6 +16,7 @@ import {
   getStats,
   setStats,
   clearRecentActivity,
+  clearSiteHistory,
   getSiteOverrides,
   setSiteOverride,
   removeSiteOverride,
@@ -133,6 +134,44 @@ describe('clearRecentActivity()', () => {
     const stats = await getStats();
     expect(stats.recentActivity).toEqual([]);
     expect(stats.totalActionsCount).toBe(10);
+  });
+
+  it('leaves the handled-domain history alone (that is clearSiteHistory)', async () => {
+    await setStats({
+      totalActionsCount: 7,
+      sitesHandled: 2,
+      handledSites: ['x.com', 'y.com'],
+      recentActivity: [{ site: 'y.com', method: 'test', preference: 'reject_all', timestamp: 'now' }],
+      lastActionDate: '2024-01-01',
+      lastActionSite: 'y.com',
+      lastActionNoticeOnly: false,
+    });
+    await clearRecentActivity();
+    const stats = await getStats();
+    expect(stats.recentActivity).toEqual([]);
+    expect(stats.handledSites).toEqual(['x.com', 'y.com']);
+    expect(stats.lastActionSite).toBe('y.com');
+  });
+});
+
+describe('clearSiteHistory()', () => {
+  it('forgets handled domains and recent activity but keeps the counters', async () => {
+    await setStats({
+      totalActionsCount: 7,
+      sitesHandled: 2,
+      handledSites: ['x.com', 'y.com'],
+      recentActivity: [{ site: 'y.com', method: 'test', preference: 'reject_all', timestamp: 'now' }],
+      lastActionDate: '2024-01-01',
+      lastActionSite: 'y.com',
+      lastActionNoticeOnly: false,
+    });
+    await clearSiteHistory();
+    const stats = await getStats();
+    expect(stats.recentActivity).toEqual([]);
+    expect(stats.handledSites).toEqual([]);
+    expect(stats.lastActionSite).toBeNull();
+    expect(stats.sitesHandled).toBe(2);
+    expect(stats.totalActionsCount).toBe(7);
   });
 });
 

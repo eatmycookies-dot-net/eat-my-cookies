@@ -29,12 +29,16 @@ const VENDOR_DIR = path.join(FIXTURE_DIR, 'vendor');
 const BROWSER_HOME_DIR = path.join(ROOT, '.tmp-browser-home-marriott-modes');
 
 const DOMAIN_SCRIPT = 'f6f2227d-5318-43ca-8e66-30acdeffa99f-test';
-// Measured from the live page's resource timings on 2026-09-07.
+// Seed set only — NOT the complete list. OneTrust resolves which per-ruleset `en.json` to
+// fetch from the visitor's geolocation, so that path is not stable across machines or over
+// time: a run from a different region asks for a different ruleset UUID. Pinning one meant
+// the request 404'd, the SDK threw on `IsGPPEnabled`, and `window.OneTrust` never existed —
+// every mode then failed with an empty cookie. Anything not listed here is fetched live and
+// cached on first request instead (see the cdn.cookielaw.org route below).
 const VENDOR_FILES = [
   'scripttemplates/otSDKStub.js',
   'scripttemplates/202411.2.0/otBannerSdk.js',
   `consent/${DOMAIN_SCRIPT}/${DOMAIN_SCRIPT}.json`,
-  `consent/${DOMAIN_SCRIPT}/01948ad7-033d-7234-b051-a1e39267b5c2/en.json`,
   'scripttemplates/202411.2.0/assets/otCenterRounded.json',
   'scripttemplates/202411.2.0/assets/v2/otPcTab.json',
   'scripttemplates/202411.2.0/assets/otCommonStyles.css',
@@ -168,11 +172,23 @@ async function runMode(mode) {
       }
       return route.fulfill({ status: 404, body: '' });
     });
-    await page.route('https://cdn.cookielaw.org/**', (route) => {
-      const rel = decodeURIComponent(new URL(route.request().url()).pathname).replace(/^\//, '');
+    // Fetch-through cache: serve from disk when we have it, otherwise download it once and
+    // keep it. Replaces a fixed allowlist that 404'd whenever OneTrust asked for a path we
+    // had not predicted — most often the geolocation-selected ruleset's `en.json`, whose
+    // UUID differs by region. A 404 there is not a soft failure: the SDK throws and
+    // `window.OneTrust` is never defined, so every assertion fails with an empty cookie.
+    await page.route('https://cdn.cookielaw.org/**', async (route) => {
+      const url = route.request().url();
+      const rel = decodeURIComponent(new URL(url).pathname).replace(/^\//, '');
       const f = path.join(VENDOR_DIR, rel);
-      if (fs.existsSync(f)) return route.fulfill({ status: 200, contentType: contentType(rel), body: fs.readFileSync(f) });
-      return route.fulfill({ status: 404, contentType: 'application/json', body: '{}' });
+      if (!fs.existsSync(f)) {
+        try {
+          await download(url, f);
+        } catch (e) {
+          return route.fulfill({ status: 404, contentType: 'application/json', body: '{}' });
+        }
+      }
+      return route.fulfill({ status: 200, contentType: contentType(rel), body: fs.readFileSync(f) });
     });
 
     let pcEverOpened = false;

@@ -8,6 +8,18 @@
   const EXPLICIT_ONETRUST_CONTROL_HOSTS = new Set(['www.bbc.com']);
   const ONETRUST_CCPA_TEXT_RE = /\b(do not sell|do not share|sale of personal data|share of personal data)\b/i;
   const ONETRUST_CCPA_GROUP_ID_RE = /^[A-Z]+_BG$/;
+  // Categories are identified by OneTrust's standard ids first, then by the category's own
+  // label, and only then by the whole row. The row also contains the description, and words
+  // there ("remembers your preferences") used to file an advertising category as functional.
+  // Unrecognized labels fall to the user's "uncategorized" choice, so advertising labels must
+  // be known in every banner language we support. Keep in sync with the copy in dom-handler.js.
+  const ONETRUST_STANDARD_CATEGORY_KINDS = {
+    C0001: 'necessary', C0002: 'analytics', C0003: 'functional', C0004: 'advertising', C0005: 'advertising',
+  };
+  const ONETRUST_NECESSARY_RE = /(?<!\b(?:not|non|no|nicht|n[aã]o|niet)[\s-]+)(?:strictly necessary|necessary cookies|essential cookies|required cookies|(?:unbedingt|zwingend) erforderlich|notwendige? cookies|strictement n[eé]cessaires|estrictamente necesarias|estritamente necess[aá]ri|strettamente necessari|strikt noodzakelijk)/i;
+  const ONETRUST_ADVERTISING_RE = /targeting|advertis|marketing|social media|sale of personal data|share of personal data|werbe|werbung|soziale (?:medien|netzwerke)|publicit|cibl(?:age|[eé])|r[eé]seaux sociaux|publicid|dirigid[ao]s|redes socia(?:les|is)|pubblicit|profilazione|advertentie|reclame|sociale media/i;
+  const ONETRUST_ANALYTICS_RE = /performance|analytics|measurement|statisti|estad[ií]stic|estat[ií]stic|analyse|analytisch|analyti[qk]|anal[ií]tic|leistung|rendimiento|desempenho|prestazion|prestatie|mesure d['’]audience/i;
+  const ONETRUST_FUNCTIONAL_RE = /functional|preference|personali[sz]ation|funktional|funktionell|fonctionn|funcional|funzional|functionele/i;
   // Distinct method name so the ISOLATED world can report ONLY this path (see main.js).
   const ONETRUST_RESYNC_METHOD = 'cmp_api:OneTrust:resync';
   // CNBC exposes a visible top-level OneTrust banner that reloads on save.
@@ -472,69 +484,29 @@
       if (!w.privacyBanner) return false;
       if (!hasVisibleSelector(CMP_SELECTORS.privacyBanner ?? [])) return false;
       if (prefs.globalPreference === 'custom') return false;
-
-      const bannerClicked = prefs.globalPreference === 'accept_all'
-        ? activateVisibleElement(firstVisibleElement([
-          '#shopify-pc__banner__btn-accept',
-          'button.shopify-pc__banner__btn-accept',
-          '#privacy-banner-accept-button',
-        ]))
-        : prefs.globalPreference === 'reject_all'
-          ? activateVisibleElement(firstVisibleElement([
-            '#shopify-pc__banner__btn-decline',
-            'button.shopify-pc__banner__btn-decline',
-            '#privacy-banner-decline-button',
-          ]))
-          : false;
-      if (bannerClicked) {
-        return 'cmp_api:Shopify';
+      // Shares the per-page Shopify lock with the isolated-world handlers (see
+      // claimShopifyFlow in dom-handler.js); without it all three clicked Decline and the
+      // reject was counted twice.
+      const token = claimShopifyFlowLock();
+      if (!token) return false;
+      let result;
+      try {
+        result = await runPrivacyBannerFlow(w, prefs);
+      } catch (error) {
+        releaseShopifyFlowLock(token);
+        throw error;
       }
-
-      if (typeof w.privacyBanner.showPreferences === 'function' &&
-        !hasVisibleSelector(shopifyPreferenceSelectors())) {
-        try {
-          await w.privacyBanner.showPreferences();
-        } catch (_) {}
+      if (!result) {
+        releaseShopifyFlowLock(token);
+        return result;
       }
-
-      const consentApi = await waitForShopifyConsentApi(w, 6000);
-      if (!consentApi?.setTrackingConsent) return false;
-
-      const desiredConsent = {
-        marketing: prefs.globalPreference === 'accept_all'
-          ? true
-          : prefs.globalPreference === 'reject_all'
-            ? false
-            : Boolean(prefs.advertising),
-        analytics: prefs.globalPreference === 'accept_all'
-          ? true
-          : prefs.globalPreference === 'reject_all'
-            ? false
-            : Boolean(prefs.analytics),
-        preferences: prefs.globalPreference === 'accept_all'
-          ? true
-          : prefs.globalPreference === 'reject_all'
-            ? false
-            : Boolean(prefs.functional) || prefs.uncategorized === 'accept',
-      };
-
-      const submission = await submitShopifyConsent(consentApi, desiredConsent);
-      if (!submission.ok) return false;
-
-      await waitForShopifyConsent(consentApi, desiredConsent, 2500).catch(() => false);
-
-      closeShopifyPrivacyUi();
-      cleanupShopifyPrivacyArtifacts();
-      await delay(150);
-      _handled = true;
-      document.dispatchEvent(new CustomEvent('__emc_handled__', {
-        detail: {
-          method: prefs.globalPreference === 'custom'
-            ? 'cmp_api:Shopify:custom'
-            : 'cmp_api:Shopify',
-        },
-      }));
-      return false;
+      // A banner click returns at once, while Shopify is still closing the banner. Hold the
+      // lock until it is gone so an isolated-world handler does not click it again, but do
+      // not delay the result: the isolated side only waits a few seconds for it.
+      void waitForDismissal(CMP_SELECTORS.privacyBanner ?? [], 7000)
+        .catch(() => false)
+        .finally(() => releaseShopifyFlowLock(token));
+      return result;
     },
     Osano: async (w, prefs) => {
       const cm = w.Osano?.cm;
@@ -702,7 +674,13 @@
       // Fides' own banner button click handlers resolve that. Must click the
       // real buttons for TCF experiences; the notice-level API alone silently
       // leaves the banner on screen.
-      if (hasFidesTcfBanner()) {
+      // A non-TCF banner_and_modal experience (lush.com/de/en, 2026-12-14) has
+      // per-notice consent the API can set exactly, so custom and the
+      // accept_all + ccpaDoNotSell hybrid take the API path below and then close
+      // the banner, instead of collapsing into the banner's "Opt out of all".
+      const wantsExactNotices = prefs.globalPreference === 'custom' ||
+        (prefs.globalPreference === 'accept_all' && prefs.ccpaDoNotSell === true);
+      if (hasFidesTcfBanner() && (isFidesTcfSite() || !wantsExactNotices)) {
         return await handleFidesTcfBanner(prefs);
       }
 
@@ -747,6 +725,93 @@
       _handled = true;
       document.dispatchEvent(new CustomEvent('__emc_handled__', {
         detail: { method: prefs.globalPreference === 'custom' ? 'cmp_api:Fides:custom' : 'cmp_api:Fides' },
+      }));
+      // updateConsent() persists the choice but never hides Fides' own banner,
+      // which can also be inserted a moment after Fides initializes (measured
+      // ~140ms later on lush.com). Its close button only hides the UI; the
+      // saved consent stays and the banner does not return on reload.
+      await closeFidesBannerAfterApiConsent(3000);
+      return false;
+    },
+    // Transcend Consent Manager (airgap.js). Confirmed live 2026-08-11 on
+    // factsmgt.com (window.airgap + window.transcend, script served from
+    // transcend-cdn.com/*/airgap.js) — no prior entry anywhere in this repo.
+    //
+    // window.airgap.optIn(purposeNames) / airgap.optOut(purposeNames) are the
+    // real API calls Transcend's own banner buttons use internally (read
+    // directly from the minified airgap.js source rather than guessed:
+    // optOut = e=>vm(e,zh(!1)), optIn = e=>vm(e,zh(!0))). Deliberately
+    // API-only, no DOM clicking: the visible banner renders inside a closed
+    // shadow root attached to #transcend-consent-manager — confirmed live via
+    // document.elementFromPoint() hit-testing the on-screen banner back to
+    // that host element while el.shadowRoot, el.innerHTML, and a full-document
+    // text search for the banner's own copy all reported it as empty/absent.
+    // Declarative selector clicking (rules/cmps.json, dom-handler.js) cannot
+    // reach this CMP's UI at all, unlike every other CMP in this file.
+    //
+    // Purpose names (Analytics/Functional/Advertising/SaleOfInfo/
+    // FirstPartyAnalytics, read live via getPurposeTypes()) are a stable,
+    // vendor-wide taxonomy baked into the airgap.js SDK itself — unlike
+    // Fides' per-deployer notice_key, no keyword classification is needed,
+    // just filtering to non-essential + configurable purposes.
+    //
+    // Custom mode is treated as a full reject, the same honest constraint
+    // already documented for Sourcepoint's GDPR privacy manager and Fides'
+    // TCF mode: mapping Transcend's purpose taxonomy onto this extension's
+    // functional/analytics/advertising categories would need per-deployer
+    // verification this codebase doesn't have yet for more than one site.
+    //
+    // Open verification gap (see docs/cmp-impact-map.md): on the one live
+    // site tested, this script was served from a /cm-test/ (staging) CDN
+    // path, airgap.getRegimes()/getPurposes() both returned {} (no active
+    // privacy regime bound to the session), and every optOut()/optIn() call
+    // logged "airgap.setConsent(): Authorization proof is untrusted" without
+    // changing getConsent() — so real end-to-end persistence has not been
+    // confirmed live yet. This handler honestly returns false rather than
+    // report success when the state doesn't verifiably change, same as every
+    // other handler in this file.
+    Transcend: async (w, prefs) => {
+      const airgap = w.airgap;
+      if (!airgap?.initialized) return false;
+
+      let purposeTypes;
+      try {
+        purposeTypes = airgap.getPurposeTypes?.();
+      } catch (_) {
+        return false;
+      }
+      if (!purposeTypes || typeof purposeTypes !== 'object') return false;
+
+      const configurablePurposes = Object.keys(purposeTypes).filter((name) => {
+        const p = purposeTypes[name];
+        return p && p.configurable && !p.essential;
+      });
+      if (!configurablePurposes.length) return false;
+
+      const wantsAcceptAll = prefs.globalPreference === 'accept_all' && prefs.ccpaDoNotSell !== true;
+      const desired = {};
+      for (const name of configurablePurposes) desired[name] = wantsAcceptAll;
+
+      try {
+        if (wantsAcceptAll) {
+          airgap.optIn(configurablePurposes);
+        } else {
+          airgap.optOut(configurablePurposes);
+        }
+      } catch (_) {
+        return false;
+      }
+
+      const verified = await waitForTranscendConsentState(desired, 2000);
+      if (!verified) return false;
+
+      _handled = true;
+      document.dispatchEvent(new CustomEvent('__emc_handled__', {
+        detail: {
+          method: prefs.globalPreference === 'custom'
+            ? 'cmp_api:Transcend:custom_as_reject'
+            : `cmp_api:Transcend:${wantsAcceptAll ? 'accept_all' : 'reject_all'}`,
+        },
       }));
       return false;
     },
@@ -1002,7 +1067,7 @@
   }
 
   const FIDES_ESSENTIAL_RE = /essential|necessary|strictly required/i;
-  const FIDES_ADVERTISING_RE = /adverti|target.{0,15}ad|\bsale\b|\bsell(?:ing)?\b|shar(?:e|ing)[\s\S]{0,20}(personal|data)|\bgpp\b.*\bus\b|\bccpa\b/i;
+  const FIDES_ADVERTISING_RE = /adverti|marketing|target.{0,15}ad|\bsale\b|\bsell(?:ing)?\b|shar(?:e|ing)[\s\S]{0,20}(personal|data)|\bgpp\b.*\bus\b|\bccpa\b/i;
   const FIDES_ANALYTICS_RE = /analytic|performance|measur/i;
   const FIDES_FUNCTIONAL_RE = /functional/i;
 
@@ -1228,6 +1293,32 @@
     return false;
   }
 
+  // After an API-only save the banner is still Fides' own pending prompt. The
+  // user path that ends it without changing anything is "Manage preferences" ->
+  // the modal (which renders the consent just saved) -> "Save"; confirmed live on
+  // lush.com/de/en that the modal shows the saved toggles and the choice survives a
+  // reload. Single native clicks: the shared synthetic click fires twice, which
+  // can open and immediately re-close the modal. Falls back to the banner's X.
+  async function closeFidesBannerAfterApiConsent(timeoutMs) {
+    if (!(await waitForFidesElementOnScreen('#fides-banner-container', timeoutMs))) return false;
+    // The container counts as on screen while it is still sliding in; its buttons
+    // only become clickable once they are inside the viewport (confirmed live).
+    await waitForFidesElementOnScreen(FIDES_BANNER_MANAGE_PREFERENCES_SEL, 2000);
+    const nativeClick = (selector) => {
+      const el = document.querySelector(selector);
+      if (!el || !isFidesElementOnScreen(el)) return false;
+      try { el.click(); return true; } catch (_) { return false; }
+    };
+    if (nativeClick(FIDES_BANNER_MANAGE_PREFERENCES_SEL) &&
+        await waitForFidesElementOnScreen('#fides-modal .fides-save-button', 2000) &&
+        nativeClick('#fides-modal .fides-save-button') &&
+        await waitForFidesTcfDismissal(3000)) {
+      return true;
+    }
+    nativeClick('#fides-banner-container .fides-close-button');
+    return waitForFidesTcfDismissal(3000);
+  }
+
   function isFidesTcfSite() {
     return window.Fides?.options?.tcfEnabled === true;
   }
@@ -1330,6 +1421,12 @@
       reject_all: ['Didomi'],
       custom: ['Didomi'],
       accept_all: ['Didomi'],
+    },
+    // Itaú shows its own banner over a hidden OneTrust one; see handleItau in main.js.
+    'www.itau.com.br': {
+      reject_all: ['OneTrust'],
+      custom: ['OneTrust'],
+      accept_all: ['OneTrust'],
     },
     'www.lemonde.fr': {
       reject_all: ['OneTrust', '_iub'],
@@ -1640,6 +1737,17 @@
       // See applyOneTrustBulkStateViaApi: some builds ship AllowAll instead of Accept.
       window.OneTrust.AllowAll();
     }
+    // Announce it, the same way applyOneTrustExpectedGroupsViaApi() does for the
+    // per-category write. This bulk write used to tell nobody. That stayed hidden while the
+    // DOM handler re-opened the preference center and re-saved on top of it; once the DOM
+    // handler stopped re-opening an already-recorded choice (fellowproducts.com fix,
+    // 2026-12-13), mlb.com applied the user's choice here and the counter never moved.
+    // Same rule as the per-category path: stay silent if a banner is on screen, and let the
+    // banner flow own the report.
+    if (hasVisibleSelector(ONETRUST_VISIBLE_SELECTORS)) return;
+    document.dispatchEvent(new CustomEvent('__emc_handled__', {
+      detail: { method: ONETRUST_RESYNC_METHOD },
+    }));
   }
 
   // Proactively syncs Guardian's USNat/CCPA opt-out via the real _sp_.usnat API
@@ -2178,6 +2286,97 @@
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     return false;
+  }
+
+  // Body of the privacyBanner handler, run only while it holds the Shopify lock.
+  async function runPrivacyBannerFlow(w, prefs) {
+    const bannerClicked = prefs.globalPreference === 'accept_all'
+      ? activateVisibleElement(firstVisibleElement([
+        '#shopify-pc__banner__btn-accept',
+        'button.shopify-pc__banner__btn-accept',
+        '#privacy-banner-accept-button',
+      ]))
+      : prefs.globalPreference === 'reject_all'
+        ? activateVisibleElement(firstVisibleElement([
+          '#shopify-pc__banner__btn-decline',
+          'button.shopify-pc__banner__btn-decline',
+          '#privacy-banner-decline-button',
+        ]))
+        : false;
+    if (bannerClicked) {
+      return 'cmp_api:Shopify';
+    }
+
+    if (typeof w.privacyBanner.showPreferences === 'function' &&
+      !hasVisibleSelector(shopifyPreferenceSelectors())) {
+      try {
+        await w.privacyBanner.showPreferences();
+      } catch (_) {}
+    }
+
+    const consentApi = await waitForShopifyConsentApi(w, 6000);
+    if (!consentApi?.setTrackingConsent) return false;
+
+    const desiredConsent = {
+      marketing: prefs.globalPreference === 'accept_all'
+        ? true
+        : prefs.globalPreference === 'reject_all'
+          ? false
+          : Boolean(prefs.advertising),
+      analytics: prefs.globalPreference === 'accept_all'
+        ? true
+        : prefs.globalPreference === 'reject_all'
+          ? false
+          : Boolean(prefs.analytics),
+      preferences: prefs.globalPreference === 'accept_all'
+        ? true
+        : prefs.globalPreference === 'reject_all'
+          ? false
+          : Boolean(prefs.functional) || prefs.uncategorized === 'accept',
+    };
+
+    const submission = await submitShopifyConsent(consentApi, desiredConsent);
+    if (!submission.ok) return false;
+
+    await waitForShopifyConsent(consentApi, desiredConsent, 2500).catch(() => false);
+
+    closeShopifyPrivacyUi();
+    cleanupShopifyPrivacyArtifacts();
+    await delay(150);
+    _handled = true;
+    document.dispatchEvent(new CustomEvent('__emc_handled__', {
+      detail: {
+        method: prefs.globalPreference === 'custom'
+          ? 'cmp_api:Shopify:custom'
+          : 'cmp_api:Shopify',
+      },
+    }));
+    return false;
+  }
+
+  // MAIN-world side of the per-page Shopify lock. Must match SHOPIFY_FLOW_LOCK_ATTR and
+  // the token format in dom-handler.js's claimShopifyFlow.
+  const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';
+  const SHOPIFY_FLOW_LOCK_TTL_MS = 20000;
+
+  function claimShopifyFlowLock() {
+    const root = document.documentElement;
+    if (!root) return null;
+    const current = root.getAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+    if (current) {
+      const claimedAt = Number(current.split(':')[1]);
+      if (Number.isFinite(claimedAt) && Date.now() - claimedAt < SHOPIFY_FLOW_LOCK_TTL_MS) return null;
+    }
+    const token = `main-${Math.random().toString(36).slice(2)}:${Date.now()}`;
+    root.setAttribute(SHOPIFY_FLOW_LOCK_ATTR, token);
+    return token;
+  }
+
+  function releaseShopifyFlowLock(token) {
+    const root = document.documentElement;
+    if (token && root?.getAttribute(SHOPIFY_FLOW_LOCK_ATTR) === token) {
+      root.removeAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+    }
   }
 
   function getShopifyConsentApi(w = window) {
@@ -3522,38 +3721,51 @@
   function desiredOneTrustToggleState(toggle, prefs) {
     return desiredOneTrustEntryState({
       id: toggle?.id?.replace(/^ot-group-id-/, '') ?? '',
+      label: oneTrustCategoryLabel(toggle?.id?.replace(/^ot-group-id-/, '') ?? '', null),
       text: oneTrustToggleText(toggle),
     }, prefs);
   }
 
-  function desiredOneTrustEntryState(entry, prefs) {
-    const id = entry?.id ?? '';
+  function oneTrustCategoryKind(entry) {
     const text = entry?.text ?? '';
+    const standard = ONETRUST_STANDARD_CATEGORY_KINDS[entry?.id ?? ''];
+    if (standard === 'necessary' || /always active/i.test(text)) return 'necessary';
+    if (standard) return standard;
 
+    // A label naming two purposes ("Analytics and Advertising") needs the stricter consent.
+    const label = entry?.label ?? '';
+    if (ONETRUST_NECESSARY_RE.test(label)) return 'necessary';
+    if (ONETRUST_ADVERTISING_RE.test(label)) return 'advertising';
+    if (ONETRUST_ANALYTICS_RE.test(label)) return 'analytics';
+    if (ONETRUST_FUNCTIONAL_RE.test(label)) return 'functional';
+
+    if (ONETRUST_NECESSARY_RE.test(text)) return 'necessary';
+    if (ONETRUST_ANALYTICS_RE.test(text)) return 'analytics';
+    if (ONETRUST_FUNCTIONAL_RE.test(text)) return 'functional';
+    if (ONETRUST_ADVERTISING_RE.test(text)) return 'advertising';
+    return null;
+  }
+
+  function oneTrustCategoryLabel(id, row) {
+    const header = document.getElementById(`ot-header-id-${id}`) ??
+      row?.querySelector?.('.ot-cat-header, .category-header, h3, h4, h5');
+    const label = header?.textContent || document.getElementById(`ot-group-id-${id}`)?.getAttribute('aria-label') || '';
+    return label.replace(/\s+/g, ' ').trim();
+  }
+
+  function desiredOneTrustEntryState(entry, prefs) {
     // Privacy-choice `_BG` groups are semantic opt-out controls even when the
     // visible label looks like a targeting/advertising category.
     if (isOneTrustCcpaEntry(entry)) {
       return prefs.ccpaDoNotSell === false;
     }
 
-    if (id === 'C0001' || /strictly necessary|necessary cookies|essential cookies|required cookies|always active/i.test(text)) {
-      return true;
-    }
-
-    if (id === 'C0002' || /performance|analytics|measurement|statistics/i.test(text)) {
-      return Boolean(prefs.analytics);
-    }
-
-    if (id === 'C0003' || /functional|preference|personalization/i.test(text)) {
-      return Boolean(prefs.functional);
-    }
-
-    if (
-      id === 'C0004' ||
-      id === 'C0005' ||
-      /targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)
-    ) {
-      return Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+    switch (oneTrustCategoryKind(entry)) {
+      case 'necessary': return true;
+      case 'analytics': return Boolean(prefs.analytics);
+      case 'functional': return Boolean(prefs.functional);
+      case 'advertising': return Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+      default:
     }
 
     if (prefs.uncategorized === 'accept') return true;
@@ -3582,7 +3794,7 @@
       const text = row.textContent?.replace(/\s+/g, ' ').trim() ?? '';
       const prev = entries.get(id);
       if (!prev || text.length > prev.text.length) {
-        entries.set(id, { id, text });
+        entries.set(id, { id, label: oneTrustCategoryLabel(id, row), text });
       }
     }
     return Array.from(entries.values());

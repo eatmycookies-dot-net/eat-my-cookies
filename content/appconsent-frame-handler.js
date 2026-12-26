@@ -46,14 +46,22 @@
   }
 
   async function run() {
-    if (await isDisabledForTopSite()) return;
-    if (await isManualConsentOpenSuppressed(referrerHost())) return;
-
-    const settings = await chrome.storage.sync.get({
-      globalPreference: 'reject_all',
-      onboardingComplete: false,
-    });
-    if (!settings.onboardingComplete) return;
+    // This script runs in every frame (all_frames + match_about_blank), so the cheap
+    // DOM check comes first and storage is only touched once a frame actually looks
+    // like an AppConsent UI. Ordinary ad/video frames do no storage I/O at all.
+    let gatePromise = null;
+    const loadSettingsIfAllowed = () => {
+      gatePromise ??= (async () => {
+        if (await isDisabledForTopSite()) return null;
+        if (await isManualConsentOpenSuppressed(referrerHost())) return null;
+        const settings = await chrome.storage.sync.get({
+          globalPreference: 'reject_all',
+          onboardingComplete: false,
+        });
+        return settings.onboardingComplete ? settings : null;
+      })().catch(() => null);
+      return gatePromise;
+    };
 
     const rejectSelectors = [
       '.button__refuseAll',
@@ -63,8 +71,7 @@
       '.button__acceptAll',
     ];
 
-    const selectors = settings.globalPreference === 'accept_all' ? acceptSelectors : rejectSelectors;
-    const report = () => {
+    const report = (settings) => {
       try {
         const site = referrerHost();
         isManualConsentOpenSuppressed(site).then((suppressed) => {
@@ -79,27 +86,58 @@
       } catch (_) {}
     };
 
+    let stopped = false;
+    let running = false;
+    let observer = null;
+    const stop = () => {
+      stopped = true;
+      try { observer?.disconnect(); } catch (_) {}
+    };
+
     const attemptHandle = async () => {
       if (!isAppConsentFrame()) return false;
+      const settings = await loadSettingsIfAllowed();
+      if (!settings) {
+        stop();
+        return false;
+      }
       const topSite = referrerHost();
       if (topSite === 'www.lefigaro.fr' && settings.globalPreference !== 'accept_all') {
         return false;
       }
+      const selectors = settings.globalPreference === 'accept_all' ? acceptSelectors : rejectSelectors;
       if (!clickSelector(selectors)) return false;
       if (!(await waitForDismissal())) return false;
-      report();
+      report(settings);
       return true;
     };
 
     if (await attemptHandle()) return;
+    if (stopped) return;
 
-    const observer = new MutationObserver(async () => {
-      if (await attemptHandle()) observer.disconnect();
+    // isAppConsentFrame() reads document.body.innerText (forces layout), so mutations
+    // are coalesced to at most one check per 250 ms, trailing check guaranteed.
+    let timer = null;
+    let lastRun = 0;
+    const tick = async () => {
+      timer = null;
+      lastRun = Date.now();
+      if (stopped || running) return;
+      running = true;
+      try {
+        if (await attemptHandle()) stop();
+      } finally {
+        running = false;
+      }
+    };
+    observer = new MutationObserver(() => {
+      if (stopped || timer) return;
+      timer = setTimeout(tick, Math.max(0, lastRun + 250 - Date.now()));
     });
     const root = document.body ?? document.documentElement;
     if (!root) return;
     observer.observe(root, { childList: true, subtree: true });
-    setTimeout(() => observer.disconnect(), 10000);
+    setTimeout(stop, 10000);
   }
 
   async function isDisabledForTopSite() {
@@ -113,7 +151,10 @@
     try {
       const result = await chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null });
       const payload = result?.[MANUAL_CONSENT_OPEN_KEY];
-      if (!payload?.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
+      // Absent marker is the normal case: return without a storage write. Only a stale
+      // marker that actually exists is removed.
+      if (!payload) return false;
+      if (!payload.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
         await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
         return false;
       }

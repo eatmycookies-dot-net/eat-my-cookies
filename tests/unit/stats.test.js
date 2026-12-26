@@ -184,6 +184,23 @@ describe('recordSite()', () => {
     const stats = await getStats();
     expect(stats.sitesHandled).toBe(3);
   });
+
+  it('keeps counting up after the domain list was cleared', async () => {
+    await setStats({
+      totalActionsCount: 5,
+      sitesHandled: 3,
+      handledSites: [],
+      recentActivity: [],
+      lastActionDate: null,
+      lastActionSite: null,
+      lastActionNoticeOnly: false,
+    });
+    await recordSite('new.com');
+    await recordSite('new.com');
+    const stats = await getStats();
+    expect(stats.sitesHandled).toBe(4);
+    expect(stats.handledSites).toEqual(['new.com']);
+  });
 });
 
 // ── getNewMilestones ──────────────────────────────────────────────────────────

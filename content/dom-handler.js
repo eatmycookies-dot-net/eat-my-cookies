@@ -8,6 +8,18 @@ const EXPLICIT_ONETRUST_CONTROL_HOSTS = new Set([
 ]);
 const ONETRUST_CCPA_TEXT_RE = /\b(do not sell|do not share|sale of personal data|share of personal data)\b/i;
 const ONETRUST_CCPA_GROUP_ID_RE = /^[A-Z]+_BG$/;
+// Categories are identified by OneTrust's standard ids first, then by the category's own
+// label, and only then by the whole row. The row also contains the description, and words
+// there ("remembers your preferences") used to file an advertising category as functional.
+// Unrecognized labels fall to the user's "uncategorized" choice, so advertising labels must
+// be known in every banner language we support. Keep in sync with the copy in cmp-api-handler.js.
+const ONETRUST_STANDARD_CATEGORY_KINDS = {
+  C0001: 'necessary', C0002: 'analytics', C0003: 'functional', C0004: 'advertising', C0005: 'advertising',
+};
+const ONETRUST_NECESSARY_RE = /(?<!\b(?:not|non|no|nicht|n[aã]o|niet)[\s-]+)(?:strictly necessary|necessary cookies|essential cookies|required cookies|(?:unbedingt|zwingend) erforderlich|notwendige? cookies|strictement n[eé]cessaires|estrictamente necesarias|estritamente necess[aá]ri|strettamente necessari|strikt noodzakelijk)/i;
+const ONETRUST_ADVERTISING_RE = /targeting|advertis|marketing|social media|sale of personal data|share of personal data|werbe|werbung|soziale (?:medien|netzwerke)|publicit|cibl(?:age|[eé])|r[eé]seaux sociaux|publicid|dirigid[ao]s|redes socia(?:les|is)|pubblicit|profilazione|advertentie|reclame|sociale media/i;
+const ONETRUST_ANALYTICS_RE = /performance|analytics|measurement|statisti|estad[ií]stic|estat[ií]stic|analyse|analytisch|analyti[qk]|anal[ií]tic|leistung|rendimiento|desempenho|prestazion|prestatie|mesure d['’]audience/i;
+const ONETRUST_FUNCTIONAL_RE = /functional|preference|personali[sz]ation|funktional|funktionell|fonctionn|funcional|funzional|functionele/i;
 const ONETRUST_RELOAD_ON_SAVE_HOSTS = new Set([
   'www.cnbc.com',
   'www.thomsonreuters.com',
@@ -712,6 +724,15 @@ async function runDOMHandler(prefs) {
       if (done || running) return;
       running = true;
       try {
+        // The user opened a consent UI themselves (footer reopen) while this watcher
+        // was still running: stand down. Without this, opening the preference center
+        // looked like a fresh actionable surface and was auto-applied and saved again
+        // (cwtv.com, 2026-12-14, on the page reloaded after the first save).
+        if (typeof isManualConsentOpenSuppressed === 'function' && await isManualConsentOpenSuppressed()) {
+          done = true;
+          resolve(null);
+          return;
+        }
         const result = await tryCMPs(cmps, prefs);
         if (result && !done) {
           done = true;
@@ -992,6 +1013,13 @@ async function tryCMPsCore(cmps, prefs) {
       }
       continue;
     }
+    if (cmp.id === 'privacytoolsbanner') {
+      const securitiResult = await executeSecuritiOptInBannerFlow(cmp, prefs);
+      if (securitiResult) {
+        return { method: securitiResult, cmpName: cmp.name };
+      }
+      // Not the opt-in variant: fall through to the rule's own actions below.
+    }
     if (cmp.id === 'trustarc') {
       const trustArcResult = await executeTrustArcFlow(cmp, prefs);
       if (trustArcResult) {
@@ -1046,11 +1074,24 @@ function hasVisibleOneTrustPrivacyChoicesEntry() {
   return hasVisibleSelector(ONETRUST_OPEN_CONTROL_SELECTORS);
 }
 
+// tryCMPsCore() calls detectCMP() for every rule in a synchronous run of misses, and each
+// script_src detector used to rebuild Array.from(document.scripts). Snapshot the script
+// srcs once per synchronous pass; the snapshot is dropped at the next microtask so a
+// later pass (after an await or a new mutation) always sees fresh scripts.
+let detectScriptSrcSnapshot = null;
+function currentScriptSrcs() {
+  if (!detectScriptSrcSnapshot) {
+    detectScriptSrcSnapshot = Array.from(document.scripts, (script) => script.src).filter(Boolean);
+    queueMicrotask(() => { detectScriptSrcSnapshot = null; });
+  }
+  return detectScriptSrcSnapshot;
+}
+
 function detectCMP(cmp) {
   return cmp.detectors.some((d) => {
     if (d.type === 'css_selector') return !!document.querySelector(d.value);
     if (d.type === 'script_src') {
-      return Array.from(document.scripts).some((script) => script.src && script.src.includes(d.value));
+      return currentScriptSrcs().some((src) => src.includes(d.value));
     }
     if (d.type === 'js_global') {
       // Can't reach page globals from ISOLATED world — check DOM signature only
@@ -1332,10 +1373,53 @@ function didomiDismissSelectors() {
   ];
 }
 
+// One Shopify consent flow per page at a time. Three handlers can see the same banner within
+// a few hundred ms of each other: handleShopifyBanner (main.js, from bootstrap and its Shopify
+// watch), executeShopifyFlow (this file, from the late DOM watcher), and the MAIN-world
+// privacyBanner handler in cmp-api-handler.js. Run together they clicked Save/Decline several
+// times and recorded the action twice, and in human testing on ceespronkstore.com (custom mode,
+// EU VPN) the preferences dialog was left open with Save focused but unsaved.
+// The lock lives on a DOM attribute because the MAIN world cannot see isolated-world
+// variables; cmp-api-handler.js reads and writes the same attribute. Claiming is a synchronous
+// read-then-write, so it cannot interleave with the other world. The timestamp lets a lock
+// left behind by a navigation or crash expire instead of blocking the page forever.
+const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';
+const SHOPIFY_FLOW_LOCK_TTL_MS = 20000;
+
+function claimShopifyFlow() {
+  const root = document.documentElement;
+  if (!root) return null;
+  const current = root.getAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+  if (current) {
+    const claimedAt = Number(current.split(':')[1]);
+    if (Number.isFinite(claimedAt) && Date.now() - claimedAt < SHOPIFY_FLOW_LOCK_TTL_MS) return null;
+  }
+  const token = `isolated-${Math.random().toString(36).slice(2)}:${Date.now()}`;
+  root.setAttribute(SHOPIFY_FLOW_LOCK_ATTR, token);
+  return token;
+}
+
+function releaseShopifyFlow(token) {
+  const root = document.documentElement;
+  if (token && root?.getAttribute(SHOPIFY_FLOW_LOCK_ATTR) === token) {
+    root.removeAttribute(SHOPIFY_FLOW_LOCK_ATTR);
+  }
+}
+
 async function executeShopifyFlow(cmp, prefs) {
   if (!hasVisibleSelector(SHOPIFY_ACTIONABLE_SURFACE_SELECTORS)) {
     return false;
   }
+  const token = claimShopifyFlow();
+  if (!token) return false;
+  try {
+    return await executeShopifyFlowLocked(cmp, prefs);
+  } finally {
+    releaseShopifyFlow(token);
+  }
+}
+
+async function executeShopifyFlowLocked(cmp, prefs) {
 
   const bannerRoot = firstVisibleElement(['#shopify-pc__banner', '.shopify-pc__banner__dialog', '#privacy-cookie-banner']);
   const prefsRoot = firstVisibleElement(['#shopify-pc__prefs__dialog', '.shopify-pc__prefs__dialog', '#privacy-preferences-modal']);
@@ -1785,9 +1869,53 @@ async function executeBigCommerceCatalystFlow(cmp, prefs) {
   return bigCommerceCatalystMethodForPrefs(prefs);
 }
 
+// Complianz's opt-out (US) banner can show only "Accept" (allroundautomations.com,
+// 2026-12-25). Its Deny/Save buttons and category checkboxes are still in the banner,
+// hidden by CSS, and work: clicking them stored a real denial that survived a reload.
+// Used only when no decline or preferences control is visible.
+function applyComplianzAcceptOnlyOptOut(prefs) {
+  const banner = Array.from(document.querySelectorAll('.cmplz-cookiebanner.optout')).find((el) => isVisible(el));
+  if (!banner) return false;
+  const visibleChoice = Array.from(banner.querySelectorAll(
+    '.cmplz-deny, .cmplz-view-preferences, .cmplz-manage-options, .cmplz-save-preferences'
+  )).some((el) => isVisible(el));
+  if (visibleChoice) return false;
+
+  if (prefs.globalPreference === 'reject_all') {
+    return dispatchNativeClick(banner.querySelector('button.cmplz-deny'));
+  }
+
+  const flowPrefs = normalizeImportedFlowPrefs(prefs);
+  const wanted = {
+    preferences: Boolean(flowPrefs.functional) || flowPrefs.uncategorized === 'accept',
+    statistics: Boolean(flowPrefs.analytics),
+    marketing: Boolean(flowPrefs.advertising) && prefs.ccpaDoNotSell === false,
+  };
+  // Nothing to withhold: the visible Accept button says exactly this.
+  if (Object.values(wanted).every(Boolean)) return false;
+  const save = banner.querySelector('button.cmplz-save-preferences');
+  if (!save) return false;
+  for (const [name, desired] of Object.entries(wanted)) {
+    const input = banner.querySelector(`input.cmplz-consent-checkbox.cmplz-${name}`);
+    if (!input) {
+      if (!desired) return false;
+      continue;
+    }
+    if (input.checked !== desired) dispatchNativeClick(input);
+    if (input.checked !== desired) return false;
+  }
+  return dispatchNativeClick(save);
+}
+
 async function executeComplianzFlow(cmp, prefs) {
   if (!hasVisibleSelector(COMPLIANZ_ACTIONABLE_SURFACE_SELECTORS)) {
     return false;
+  }
+
+  if (applyComplianzAcceptOnlyOptOut(prefs)) {
+    return (await waitForDismissal(cmp, selectorActions(complianzDismissSelectors()), 6000))
+      ? `dom:complianz:${prefs.globalPreference}`
+      : false;
   }
 
   if (prefs.globalPreference === 'accept_all' && (
@@ -1903,6 +2031,65 @@ async function executeBorlabsFlow(cmp, prefs) {
   if (!(await waitForDismissal(cmp, selectorActions(borlabsDismissSelectors()), 5000))) return false;
 
   return prefs.globalPreference === 'custom' ? 'dom:borlabs:custom' : `dom:borlabs:${prefs.globalPreference}`;
+}
+
+// Securiti's cookieconsent banner in opt-in mode (tim.com.br, 2026-12-14):
+// "Aceitar" is .cc-allow and "Dispensar" (.cc-dismiss) DECLINES — the opposite of
+// the info-type banner (americanas.com.br) the rule's accept_all action was written
+// for, where dismiss acknowledges. Measured: clicking Dispensar stored only the two
+// locked categories as consented. "Alterar preferências" opens Securiti's modal,
+// whose unlocked categories are mapped by name and saved with "Salvar alterações".
+const SECURITI_OPT_IN_BANNER = '.cc-window.cc-type-opt-in';
+
+async function waitForSecuritiBannerFade(timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const banner = document.querySelector(SECURITI_OPT_IN_BANNER);
+    if (!banner || Number(getComputedStyle(banner).opacity) >= 0.99) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function executeSecuritiOptInBannerFlow(cmp, prefs) {
+  if (!hasVisibleSelector([SECURITI_OPT_IN_BANNER])) return false;
+  // The banner fades in and out. Clicked before it has faded in, there is nothing to fade
+  // out, so the library never sets display:none: the choice is saved but a transparent
+  // banner stays over the page (tim.com.br, 2026-12-25). Wait for the fade-in.
+  await waitForSecuritiBannerFade();
+  const dismissSelectors = [SECURITI_OPT_IN_BANNER, '.cmp-modal'];
+  const dismissed = () => waitForDismissal(cmp, selectorActions(dismissSelectors), 6000);
+
+  if (prefs.globalPreference === 'accept_all') {
+    if (!clickFirstVisible([`${SECURITI_OPT_IN_BANNER} .cc-allow`])) return false;
+    return (await dismissed()) ? 'dom:privacytoolsbanner:accept_all' : false;
+  }
+  if (prefs.globalPreference === 'reject_all') {
+    // The same markup comes from the open-source cookieconsent library, where a stored
+    // "dismiss" counts as consent (hasConsented()). Only Securiti's dismiss declines.
+    const declineSelectors = [`${SECURITI_OPT_IN_BANNER} .cc-deny`];
+    if (document.querySelector('#securitiCmpCookiePrefBtn')) declineSelectors.push(`${SECURITI_OPT_IN_BANNER} .cc-dismiss`);
+    if (!clickFirstVisible(declineSelectors)) return false;
+    return (await dismissed()) ? 'dom:privacytoolsbanner:reject_all' : false;
+  }
+
+  const flowPrefs = normalizeImportedFlowPrefs(prefs);
+  if (!hasVisibleSelector(['.cmp-modal']) && !clickFirstVisible(['#securitiCmpCookiePrefBtn'])) return false;
+  if (!(await waitForAnyVisible(['.cmp-modal .cmp-save-btn'], 4000))) return false;
+
+  for (const toggle of document.querySelectorAll('.cmp-modal input[type="checkbox"][id^="cookieSwitch-"]')) {
+    if (toggle.disabled) continue;
+    const name = toggle.getAttribute('name') || toggle.getAttribute('aria-label') || '';
+    let desired;
+    if (/public|advert|marketing|werb/i.test(name)) desired = wantsAdvertisingCategoryConsent(flowPrefs);
+    else if (/funcional|functional|prefer/i.test(name)) desired = Boolean(flowPrefs.functional);
+    else if (/an[aá]lis|analytic|desempenho|performance|estat/i.test(name)) desired = Boolean(flowPrefs.analytics);
+    else desired = flowPrefs.uncategorized === 'accept';
+    if (toggle.checked !== desired) dispatchNativeClick(toggle);
+    if (toggle.checked !== desired) return false;
+  }
+
+  if (!clickFirstVisible(['.cmp-modal .cmp-save-btn'])) return false;
+  return (await dismissed()) ? 'dom:privacytoolsbanner:custom' : false;
 }
 
 async function executeCookieInformationFlow(cmp, prefs) {
@@ -3320,6 +3507,16 @@ function openOneTrustPreferenceCenter(host = location.hostname, { settingsVisibl
     return { opened: true, scrollPosition };
   }
 
+  // Opening a preference center that is already rendered but offers nothing these
+  // flows can drive (no category row with its toggle, no reject/accept-all button)
+  // can only fail afterwards, and the failed flow left it open and reopened it on
+  // every DOM retry. cwtv.com (2026-12-14, US): OneTrust's tab layout keeps each
+  // toggle outside its data-optanongroupid menu row; the MAIN-world handler saves
+  // the right state there, so leave the page alone.
+  if (oneTrustPreferenceCenterIsUnactionable()) {
+    return { opened: false, scrollPosition: null };
+  }
+
   const opened = clickFirstVisible([
     ...ONETRUST_OPEN_CONTROL_SELECTORS,
   ]) || invokeOneTrustToggleInfoDisplay() || (allowContinue && clickOneTrustContinueToSettings(host));
@@ -3328,6 +3525,18 @@ function openOneTrustPreferenceCenter(host = location.hostname, { settingsVisibl
     opened: Boolean(opened),
     scrollPosition: opened ? scrollPosition : null,
   };
+}
+
+function oneTrustPreferenceCenterIsUnactionable() {
+  const pc = document.querySelector('#onetrust-pc-sdk');
+  if (!pc || !pc.querySelector('[data-optanongroupid]')) return false;
+  if (oneTrustCategoryToggles().length) return false;
+  return !pc.querySelector([
+    '.ot-pc-refuse-all-handler',
+    '#accept-recommended-btn-handler',
+    '#onetrust-reject-all-handler',
+    '#onetrust-accept-btn-handler',
+  ].join(', '));
 }
 
 function scheduleOneTrustPostSaveSettle(host = location.hostname, scrollPosition = null, expectedGroups = null) {
@@ -3508,38 +3717,51 @@ function applyOneTrustCustomPreferences(prefs) {
 function desiredOneTrustToggleState(toggle, prefs) {
   return desiredOneTrustEntryState({
     id: toggle?.id?.replace(/^ot-group-id-/, '') ?? '',
+    label: oneTrustCategoryLabel(toggle?.id?.replace(/^ot-group-id-/, '') ?? '', null),
     text: oneTrustToggleText(toggle),
   }, prefs);
 }
 
-function desiredOneTrustEntryState(entry, prefs) {
-  const id = entry?.id ?? '';
+function oneTrustCategoryKind(entry) {
   const text = entry?.text ?? '';
+  const standard = ONETRUST_STANDARD_CATEGORY_KINDS[entry?.id ?? ''];
+  if (standard === 'necessary' || /always active/i.test(text)) return 'necessary';
+  if (standard) return standard;
 
+  // A label naming two purposes ("Analytics and Advertising") needs the stricter consent.
+  const label = entry?.label ?? '';
+  if (ONETRUST_NECESSARY_RE.test(label)) return 'necessary';
+  if (ONETRUST_ADVERTISING_RE.test(label)) return 'advertising';
+  if (ONETRUST_ANALYTICS_RE.test(label)) return 'analytics';
+  if (ONETRUST_FUNCTIONAL_RE.test(label)) return 'functional';
+
+  if (ONETRUST_NECESSARY_RE.test(text)) return 'necessary';
+  if (ONETRUST_ANALYTICS_RE.test(text)) return 'analytics';
+  if (ONETRUST_FUNCTIONAL_RE.test(text)) return 'functional';
+  if (ONETRUST_ADVERTISING_RE.test(text)) return 'advertising';
+  return null;
+}
+
+function oneTrustCategoryLabel(id, row) {
+  const header = document.getElementById(`ot-header-id-${id}`) ??
+    row?.querySelector?.('.ot-cat-header, .category-header, h3, h4, h5');
+  const label = header?.textContent || document.getElementById(`ot-group-id-${id}`)?.getAttribute('aria-label') || '';
+  return label.replace(/\s+/g, ' ').trim();
+}
+
+function desiredOneTrustEntryState(entry, prefs) {
   // Privacy-choice `_BG` groups are semantic opt-out controls even when the
   // visible label looks like a targeting/advertising category.
   if (isOneTrustCcpaEntry(entry)) {
     return prefs.ccpaDoNotSell === false;
   }
 
-  if (id === 'C0001' || /strictly necessary|necessary cookies|essential cookies|required cookies|always active/i.test(text)) {
-    return true;
-  }
-
-  if (id === 'C0002' || /performance|analytics|measurement|statistics/i.test(text)) {
-    return Boolean(prefs.analytics);
-  }
-
-  if (id === 'C0003' || /functional|preference|personalization/i.test(text)) {
-    return Boolean(prefs.functional);
-  }
-
-  if (
-    id === 'C0004' ||
-    id === 'C0005' ||
-    /targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)
-  ) {
-    return Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+  switch (oneTrustCategoryKind(entry)) {
+    case 'necessary': return true;
+    case 'analytics': return Boolean(prefs.analytics);
+    case 'functional': return Boolean(prefs.functional);
+    case 'advertising': return Boolean(prefs.advertising) && prefs.ccpaDoNotSell === false;
+    default:
   }
 
   if (prefs.uncategorized === 'accept') return true;
@@ -3569,6 +3791,7 @@ function oneTrustCategoryToggles() {
     if (!(toggle instanceof HTMLInputElement)) continue;
     const next = {
       id,
+      label: oneTrustCategoryLabel(id, row),
       text: row.textContent?.replace(/\s+/g, ' ').trim() ?? '',
       toggle,
     };
@@ -3705,14 +3928,54 @@ function oneTrustConsentAlreadySatisfied(prefs) {
   if (typeof prefs?.ccpaDoNotSell !== 'boolean') return false;
   if (hasVisibleSelector(ONETRUST_ACTIONABLE_SURFACE_SELECTORS)) return false;
 
+  const toggles = oneTrustCategoryToggles();
+  if (!toggles.length) return oneTrustRecordedConsentAlreadySatisfied(prefs);
+
   const expectedGroups = {};
   const preferenceCarryingIds = [];
-  for (const entry of oneTrustCategoryToggles()) {
+  for (const entry of toggles) {
     const desired = desiredOneTrustEntryState(entry, prefs);
     if (desired === null) continue;
     expectedGroups[entry.id] = desired;
     if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(entry.id);
     if (Boolean(entry.toggle?.checked) !== desired) return false;
+  }
+  if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
+
+  return oneTrustConsentGroupsStrictMatch(expectedGroups);
+}
+
+// Group ids whose meaning OneTrust fixes by convention, so they can be judged without the
+// preference center's label text.
+const ONETRUST_STANDARD_GROUP_ID_RE = /^C000[1-5]$/;
+
+// Fallback for a page where the preference center has not been rendered, so there are no
+// toggles to read. Measured on fellowproducts.com, Dec 13, 2026 (EU VPN): saving reloads the
+// page, and on the reloaded page the cookie already held the user's choice
+// (C0001:1, C0002-5:0, interaction recorded) but no category rows existed yet. With no
+// categories the check above could never pass, so the DOM handler opened the preference
+// center from the footer "Cookie Preferences" link on every load and left it open.
+//
+// Judged from the recorded cookie alone, and only when every recorded group is a standard
+// id (C0001-C0005 or a "_BG" opt-out): a numeric or vendor-specific id (marriott.com's
+// 1/3/4/6, TCF stacks) cannot be mapped to a preference without its label, so any such
+// group keeps the old answer, "not satisfied". The decisiveness rules are unchanged.
+function oneTrustRecordedConsentAlreadySatisfied(prefs) {
+  const recorded = readOneTrustConsentGroups();
+  const ids = recorded ? Object.keys(recorded) : [];
+  if (!ids.length) return false;
+  if (!ids.every((id) => ONETRUST_STANDARD_GROUP_ID_RE.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) {
+    return false;
+  }
+
+  const expectedGroups = {};
+  const preferenceCarryingIds = [];
+  for (const id of ids) {
+    const entry = { id, text: '' };
+    const desired = desiredOneTrustEntryState(entry, prefs);
+    if (desired === null) return false;
+    expectedGroups[id] = desired;
+    if (oneTrustEntryCarriesUserPreference(entry, prefs)) preferenceCarryingIds.push(id);
   }
   if (!oneTrustExpectationIsDecisive(expectedGroups, prefs, preferenceCarryingIds)) return false;
 

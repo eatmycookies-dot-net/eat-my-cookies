@@ -191,6 +191,10 @@
   "settingsClearOverrides": {
     "message": "Limpar exceções de sites"
   },
+  "settingsClearSiteHistory": {
+    "message": "Limpar histórico de sites",
+    "description": "Settings button: forget which sites were handled (keeps totals)"
+  },
   "settingsReportBug": {
     "message": "Relatar um bug ↗"
   },

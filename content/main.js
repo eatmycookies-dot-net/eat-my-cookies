@@ -36,6 +36,11 @@ const REJECT_RELOAD_GUARD_HOSTS = new Set([
   // no memory of the prior attempt re-opens real, on-page UI and can repeat, hitting
   // the loop-breaker in utils/loop-detection.js and auto-disabling the extension here.
   'kpmg.com',
+  // fellowproducts.com: confirmed live 2026-12-13 (EU VPN, storage cleared per load) that
+  // saving from the OneTrust preference center ("Confirm My Choices") writes the cookie
+  // and then reloads the page. Without this guard the save was applied correctly but
+  // never reached the activity log, because the reload beat the report.
+  'fellowproducts.com',
 ]);
 const PRE_HANDLE_PENDING_TTL_MS = 20000;
 // How long a reloaded page waits for OneTrust to finish persisting consent before
@@ -84,6 +89,23 @@ let siteSpecificFlowLock = null;
 let shopifyWatchStarted = false;
 let osanoWatchStarted = false;
 let lateDomWatchStarted = false;
+const WATCH_COALESCE_MS = 250;
+const WATCH_ATTRIBUTE_FILTER = ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal'];
+// In-memory mirror of the manual-consent marker. The late/Osano/Shopify/site-specific
+// watchers consult the marker on every (coalesced) DOM mutation for up to 120 s, so a
+// chrome.storage.local.get — plus a remove() write — per call was hundreds of storage
+// round-trips per second on busy pages. The storage value stays the source of truth
+// (other tabs/frames set it); this cache is loaded once and kept current through
+// chrome.storage.onChanged.
+let manualConsentMarkerCache; // undefined = not loaded yet, null = absent
+let manualConsentMarkerLoad = null;
+try {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, MANUAL_CONSENT_OPEN_KEY)) {
+      manualConsentMarkerCache = changes[MANUAL_CONSENT_OPEN_KEY].newValue ?? null;
+    }
+  });
+} catch (_) {}
 let bloombergCcpaBridgeInstalled = false;
 let bloombergCcpaWatchToken = 0;
 let bloombergCcpaManualOpenUntil = 0;
@@ -127,6 +149,23 @@ const ACCEPT_OR_WARN_SITES = {
     reason: 'This wall currently offers accepting cookies or a subscription-based rejection flow.',
     detectSelectors: ['#appconsent', 'iframe[title="Consent window"]', '.fig-consent-banner__button', '.fig-consent-banner__accept'],
     acceptSelectors: ['.fig-consent-banner__accept', '.button__acceptAll'],
+  },
+  'www.20minutes.fr': {
+    // Confirmed live 2026-12-13 (non-VPN): the Didomi notice's only non-accept
+    // control is "Refuser et s'abonner". Any refusal — the notice button or a
+    // correct Didomi API reject (every purpose stored as disabled) — makes the
+    // site redirect to membre.20minutes.fr/abonnement/inscription/, and the
+    // notice comes back on the next visit. Auto-rejecting therefore repeats on
+    // every page load until the loop breaker auto-disables the extension here.
+    // Detection keys on the paid-refusal wording so a future free reject falls
+    // back to the generic Didomi path instead of staying flagged.
+    reason: 'Refusing cookies on 20 Minutes redirects to a paid subscription page, and the cookie notice returns on the next visit. Accepting is the only free path to the content.',
+    detectSelectors: ["text:refuser et s'abonner", 'text:refuser et s’abonner'],
+    // Didomi renders the notice a few seconds after DOMContentLoaded here; a
+    // miss falls through to the generic Didomi reject, which restarts the loop.
+    detectTimeoutMs: 10000,
+    watchSelectors: ['#didomi-notice', '#didomi-popup'],
+    acceptSelectors: ['#didomi-notice-agree-button', 'text:accepter et fermer'],
   },
   'www.abc.es': {
     reason: 'Rejecting cookies requires a paid subscription (€3.99+/month). Accept is the only free path.',
@@ -1111,20 +1150,28 @@ function installManualConsentOpenGuard() {
   }, true);
 }
 
+// OneTrust's own reopen hooks. Sites may put them on a bare element with no link,
+// button role or tabindex (cwtv.com: <li class="ot-sdk-show-settings">), which the
+// generic clickable lookup misses, so a manual reopen was not recognised and the
+// open preference center got auto-applied and saved again.
+const ONETRUST_REOPEN_HOOK_SELECTOR = '.ot-sdk-show-settings, #ot-sdk-btn, .optanon-show-settings';
+const MANUAL_CONSENT_CLICKABLE_SELECTOR = `a, button, [role="button"], [tabindex], ${ONETRUST_REOPEN_HOOK_SELECTOR}`;
+
 function manualConsentClickTarget(event) {
   const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
   for (const node of path) {
     if (node instanceof Element) {
-      const target = node.closest?.('a, button, [role="button"], [tabindex]');
+      const target = node.closest?.(MANUAL_CONSENT_CLICKABLE_SELECTOR);
       if (target) return target;
     }
   }
   return event.target instanceof Element
-    ? event.target.closest('a, button, [role="button"], [tabindex]')
+    ? event.target.closest(MANUAL_CONSENT_CLICKABLE_SELECTOR)
     : null;
 }
 
 function isManualConsentOpenTarget(target) {
+  if (target.matches?.(ONETRUST_REOPEN_HOOK_SELECTOR)) return true;
   const textParts = [
     target.textContent,
     target.getAttribute?.('aria-label'),
@@ -1162,18 +1209,20 @@ const CURRENT_PAGE_LOAD_ID = `${Date.now()}:${Math.random().toString(36).slice(2
 
 async function markManualConsentOpen(target) {
   try {
-    await chrome.storage.local.set({
-      [MANUAL_CONSENT_OPEN_KEY]: {
-        site,
-        timestamp: Date.now(),
-        url: location.href,
-        pageLoadId: CURRENT_PAGE_LOAD_ID,
-        target: (target.textContent || target.getAttribute?.('aria-label') || target.getAttribute?.('title') || target.getAttribute?.('href') || '')
-          .trim()
-          .replace(/\s+/g, ' ')
-          .slice(0, 120),
-      },
-    });
+    const marker = {
+      site,
+      timestamp: Date.now(),
+      url: location.href,
+      pageLoadId: CURRENT_PAGE_LOAD_ID,
+      target: (target.textContent || target.getAttribute?.('aria-label') || target.getAttribute?.('title') || target.getAttribute?.('href') || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 120),
+    };
+    // Update the in-memory mirror first so a watcher tick racing the storage write
+    // already sees the suppression.
+    manualConsentMarkerCache = marker;
+    await chrome.storage.local.set({ [MANUAL_CONSENT_OPEN_KEY]: marker });
     // Proactive self-cleanup so the stored marker doesn't linger and look
     // like it's still active in storage inspection long after it has
     // stopped actually suppressing anything — it otherwise only gets
@@ -1192,12 +1241,29 @@ async function markManualConsentOpen(target) {
   } catch (_) {}
 }
 
+async function readManualConsentMarker() {
+  if (manualConsentMarkerCache !== undefined) return manualConsentMarkerCache;
+  manualConsentMarkerLoad ??= chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null })
+    .then((result) => {
+      if (manualConsentMarkerCache === undefined) manualConsentMarkerCache = result?.[MANUAL_CONSENT_OPEN_KEY] ?? null;
+      return manualConsentMarkerCache;
+    })
+    .catch(() => null)
+    .finally(() => { manualConsentMarkerLoad = null; });
+  return manualConsentMarkerLoad;
+}
+
+async function clearStaleManualConsentMarker() {
+  manualConsentMarkerCache = null;
+  await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
+}
+
 async function isManualConsentOpenSuppressed(host = site) {
   try {
-    const result = await chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null });
-    const payload = result?.[MANUAL_CONSENT_OPEN_KEY];
-    if (!payload?.timestamp) {
-      await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
+    const payload = await readManualConsentMarker();
+    if (!payload) return false;
+    if (!payload.timestamp) {
+      await clearStaleManualConsentMarker();
       return false;
     }
     // A page load/reload since the marker was set is proof the manually
@@ -1205,7 +1271,7 @@ async function isManualConsentOpenSuppressed(host = site) {
     // so there's no reason to keep waiting out the rest of the window.
     const markerPredatesThisPageLoad = payload.pageLoadId && payload.pageLoadId !== CURRENT_PAGE_LOAD_ID;
     if (markerPredatesThisPageLoad || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
-      await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
+      await clearStaleManualConsentMarker();
       return false;
     }
     return !payload.site || payload.site === host || payload.site === site;
@@ -1288,15 +1354,16 @@ function scheduleDynamicSiteSpecificWatch() {
     }
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     siteSpecificWatchStarted = false;
@@ -1345,11 +1412,14 @@ async function handleSiteSpecificFlow(siteOverrides, prefs) {
   if (site === 'github.com') {
     return handleGitHub(prefs, siteOverrides);
   }
+  if (site === 'www.itau.com.br') {
+    return handleItau(prefs, siteOverrides);
+  }
 
   const config = ACCEPT_OR_WARN_SITES[site];
   if (!config) return false;
 
-  const visible = await waitForSiteSelectors(config.detectSelectors, 4000);
+  const visible = await waitForSiteSelectors(config.detectSelectors, config.detectTimeoutMs ?? 4000);
   if (!visible) return false;
 
   const canAutoAccept = prefs.globalPreference === 'accept_all' || siteOverrides.alwaysAccept;
@@ -1379,6 +1449,17 @@ async function handleSiteSpecificFlow(siteOverrides, prefs) {
 async function handleShopifyBanner(prefs) {
   if (await isManualConsentOpenSuppressed()) return false;
   if (!hasVisibleShopifySurface()) return false;
+  // Shared with dom-handler.js's executeShopifyFlow: only one Shopify flow acts per page.
+  const token = claimShopifyFlow();
+  if (!token) return false;
+  try {
+    return await handleShopifyBannerLocked(prefs);
+  } finally {
+    releaseShopifyFlow(token);
+  }
+}
+
+async function handleShopifyBannerLocked(prefs) {
 
   const dialog = findVisibleShopifyPrefsDialog();
   const banner = findVisibleShopifyBanner();
@@ -1496,6 +1577,18 @@ function scheduleShopifyWatch(prefs) {
 
   const tryHandle = async () => {
     if (stopped || running) return;
+    // Claim the guard before the first await: otherwise every mutation that lands while
+    // the suppression check is in flight passes the check above and several handler
+    // runs start concurrently.
+    running = true;
+    try {
+      await tryHandleOnce();
+    } finally {
+      running = false;
+    }
+  };
+
+  const tryHandleOnce = async () => {
     if (await isManualConsentOpenSuppressed()) {
       stop();
       return;
@@ -1516,24 +1609,20 @@ function scheduleShopifyWatch(prefs) {
       stop();
       return;
     }
-    running = true;
-    try {
-      const handled = await handleShopifyBanner(prefs);
-      if (handled) stop();
-    } finally {
-      running = false;
-    }
+    const handled = await handleShopifyBanner(prefs);
+    if (handled) stop();
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     shopifyWatchStarted = false;
@@ -1559,6 +1648,18 @@ function scheduleOsanoWatch(prefs) {
 
   const tryHandle = async () => {
     if (stopped || running) return;
+    // Claim the guard before the first await: otherwise every mutation that lands while
+    // the suppression check is in flight passes the check above and several handler
+    // runs start concurrently.
+    running = true;
+    try {
+      await tryHandleOnce();
+    } finally {
+      running = false;
+    }
+  };
+
+  const tryHandleOnce = async () => {
     if (await isManualConsentOpenSuppressed()) {
       stop();
       return;
@@ -1581,30 +1682,26 @@ function scheduleOsanoWatch(prefs) {
     }
     if (!hasVisibleOsanoSurface()) return;
 
-    running = true;
-    try {
-      const result = await runDOMHandler(prefs);
-      if (!result) return;
-      if (result.preHandled) {
-        stop();
-        return;
-      }
-      await reportDomResult(result, prefs);
+    const result = await runDOMHandler(prefs);
+    if (!result) return;
+    if (result.preHandled) {
       stop();
-    } finally {
-      running = false;
+      return;
     }
+    await reportDomResult(result, prefs);
+    stop();
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     osanoWatchStarted = false;
@@ -1631,6 +1728,18 @@ function scheduleLateDomWatch(prefs) {
 
   const tryHandle = async () => {
     if (stopped || running) return;
+    // Claim the guard before the first await: otherwise every mutation that lands while
+    // the suppression check is in flight passes the check above and several handler
+    // runs start concurrently.
+    running = true;
+    try {
+      await tryHandleOnce();
+    } finally {
+      running = false;
+    }
+  };
+
+  const tryHandleOnce = async () => {
     if (await isManualConsentOpenSuppressed()) {
       stop();
       return;
@@ -1651,36 +1760,31 @@ function scheduleLateDomWatch(prefs) {
       stop();
       return;
     }
-
-    running = true;
-    try {
-      if (await handleSiteSpecificFlow({}, prefs)) {
-        stop();
-        return;
-      }
-
-      const result = await runDOMHandler(prefs);
-      if (!result) return;
-      if (result.preHandled) {
-        stop();
-        return;
-      }
-      await reportDomResult(result, prefs);
+    if (await handleSiteSpecificFlow({}, prefs)) {
       stop();
-    } finally {
-      running = false;
+      return;
     }
+
+    const result = await runDOMHandler(prefs);
+    if (!result) return;
+    if (result.preHandled) {
+      stop();
+      return;
+    }
+    await reportDomResult(result, prefs);
+    stop();
   };
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(coalesceWatchCallback(() => {
     void tryHandle();
-  });
+  }));
 
   try {
     observer.observe(document.body ?? document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: WATCH_ATTRIBUTE_FILTER,
     });
   } catch (_) {
     lateDomWatchStarted = false;
@@ -1691,6 +1795,26 @@ function scheduleLateDomWatch(prefs) {
     setTimeout(() => { void tryHandle(); }, ms);
   }
   setTimeout(() => stop(), 35000);
+}
+
+// Shared by the post-bootstrap MutationObserver watchers. These run on every page for
+// 15–120 s; on busy pages (ads, carousels, React re-renders) the raw mutation stream is
+// hundreds of callbacks per second. Coalesce to at most one call per WATCH_COALESCE_MS
+// with the trailing call guaranteed (a mutation during the wait is covered by the
+// pending timer), and only observe attributes that can actually show/hide a banner
+// (WATCH_COALESCE_MS / WATCH_ATTRIBUTE_FILTER are declared with the other watch state).
+function coalesceWatchCallback(fn, waitMs = WATCH_COALESCE_MS) {
+  let lastRun = 0;
+  let timer = null;
+  return () => {
+    if (timer) return;
+    const delay = Math.max(0, lastRun + waitMs - Date.now());
+    timer = setTimeout(() => {
+      timer = null;
+      lastRun = Date.now();
+      fn();
+    }, delay);
+  };
 }
 
 function hasVisibleOsanoSurface() {
@@ -2706,23 +2830,41 @@ async function handleDW(prefs) {
 
 async function handleFT(siteOverrides, prefs) {
   // FT's real consent actions happen inside a cross-origin Sourcepoint iframe.
-  // This page-level helper only opens the correct manager entry point for the US variant,
-  // where FT injects a "Manage Cookies" / "Do Not Sell My Personal Information" link
-  // outside the iframe. Success is reported by the dedicated frame handler.
-  if (prefs.globalPreference === 'accept_all' || siteOverrides.alwaysAccept) {
-    return false;
-  }
+  // This page-level helper only opens the correct manager entry point; success is
+  // reported by the dedicated frame handler.
   if (isFlowCoolingDown('ft')) return true;
 
-  const openerSelectors = [
+  // US visitors get no banner at all: FT silently writes a default FTConsent with
+  // sellorshareOnsite:on, and the only opt-out is the footer link that FT relabels
+  // from "Manage Cookies" to "Do Not Sell My Personal Information" once Sourcepoint
+  // has decided the visit is US (confirmed live 2026-12-14). Clicked before the
+  // relabel, the same link opens the GDPR privacy manager, whose Reject closes the
+  // modal but never records the US opt-out. So wait for the relabelled link (or
+  // the EU notice frame) before choosing an opener.
+  const usOpenerSelectors = [
     'a[aria-label*="do not sell my personal information" i]',
     'button[aria-label*="do not sell my personal information" i]',
     'a[title*="do not sell my personal information" i]',
     'button[title*="do not sell my personal information" i]',
+    'text:do not sell my personal information',
+  ];
+  const region = await waitForFTRegionSignal(usOpenerSelectors, 6000);
+  if (region === 'us') {
+    const wantsOptOut = prefs.ccpaDoNotSell !== false;
+    if (ftSellOrShareOptedOut() === wantsOptOut) return true;
+    startFlowCooldown('ft');
+    return clickElement(usOpenerSelectors);
+  }
+
+  if (prefs.globalPreference === 'accept_all' || siteOverrides.alwaysAccept) {
+    return false;
+  }
+
+  const openerSelectors = [
+    ...usOpenerSelectors,
     'a[href*="/preferences/manage-cookies"]',
     'button[data-trackable*="Manage Cookies" i]',
     'a[data-trackable*="Manage Cookies" i]',
-    'text:do not sell my personal information',
     'text:manage cookies',
   ];
 
@@ -2731,6 +2873,27 @@ async function handleFT(siteOverrides, prefs) {
 
   startFlowCooldown('ft');
   return clickElement(openerSelectors);
+}
+
+async function waitForFTRegionSignal(usOpenerSelectors, timeoutMs) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (usOpenerSelectors.some((selector) => {
+      const el = queryElement(selector);
+      return el && isVisible(el);
+    })) return 'us';
+    if (hasVisibleFTConsentFrame()) return 'notice';
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return null;
+}
+
+function ftSellOrShareOptedOut() {
+  const raw = readCookie('FTConsent');
+  if (!raw) return false;
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch (_) {}
+  return /(?:^|,)sellorshareOnsite:off(?:,|$)/.test(decoded);
 }
 
 async function handleEuronews(prefs) {
@@ -3116,6 +3279,103 @@ function githubCategoryValue(normalizedName, prefs, acceptAll) {
   if (normalizedName === 'analytics') return prefs.analytics ? 'accept' : 'reject';
   if (normalizedName === 'socialmedia') return prefs.advertising ? 'accept' : 'reject';
   return prefs.uncategorized === 'accept' ? 'accept' : 'reject';
+}
+
+// itau.com.br (2026-12-25) keeps OneTrust's own banner at display:none and shows its own
+// <itau-cookie-consent-banner> (open shadow root) on top of the OneTrust SDK. Its
+// buttons write the real OptanonConsent groups; writing them through the OneTrust API
+// instead leaves this banner on screen, so OneTrust is blocked for this host in
+// cmp-api-handler.js and this flow is the only owner.
+const ITAU_BANNER_PREFIX = '#itau-cookie-consent-banner';
+const ITAU_MODAL_SELECTOR = 'section.cookie-consent-modal';
+
+async function handleItau(prefs, siteOverrides) {
+  const acceptAll = prefs.globalPreference === 'accept_all' || Boolean(siteOverrides.alwaysAccept);
+  const custom = prefs.globalPreference === 'custom' && !acceptAll;
+  const doNotSell = prefs.ccpaDoNotSell === true && !siteOverrides.alwaysAccept;
+  const wanted = {
+    functional: acceptAll || (custom && Boolean(prefs.functional)),
+    analytics: acceptAll || (custom && Boolean(prefs.analytics)),
+    advertising: (acceptAll || (custom && Boolean(prefs.advertising))) && !doNotSell,
+  };
+  // Social media (C0005) has no switch in the site's dialog: only accept-all turns it on
+  // and only its "Rejeitar" turns it off, so it is checked in that direction only.
+  const socialLeftOn = () => !wanted.advertising && evaluateOneTrustConsentGroups({ C0005: false }) === 'mismatch';
+  const saved = () => /(?:^|;\s*)OptanonAlertBoxClosed=/.test(document.cookie) && !socialLeftOn() &&
+    evaluateOneTrustConsentGroups({
+      C0002: wanted.analytics,
+      C0003: wanted.functional,
+      C0004: wanted.advertising,
+    }) === 'match';
+
+  const find = (selector) => {
+    const el = document.querySelector('itau-cookie-consent-banner')?.shadowRoot?.querySelector(selector);
+    return el && isVisible(el) ? el : null;
+  };
+  const waitUntil = async (check, timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (check()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  };
+  const banner = () => find(`${ITAU_BANNER_PREFIX}-reject-cookies-btn`);
+  // Shown instead of the banner once a choice exists: the site's own reopen button.
+  const reopenButton = () => find('button.fab-button');
+
+  if (!(await waitUntil(() => banner() || reopenButton(), 15000))) return false;
+  // Already recorded and the banner is gone: nothing to do on this page.
+  if (!banner() && saved()) return true;
+
+  // Matched by structure, not text: through a VPN the site's translations can fail to
+  // load, leaving the dialog's headings and buttons blank.
+  const modalButton = (selector) => find(ITAU_MODAL_SELECTOR)?.querySelector(selector) ?? null;
+  const giveUp = () => {
+    modalButton('button.ids-icon-button')?.click();
+    return false;
+  };
+  const values = Object.values(wanted);
+  if (banner() && values.every(Boolean)) {
+    find(`${ITAU_BANNER_PREFIX}-accept-cookies-btn`)?.click();
+  } else if (banner() && !values.some(Boolean)) {
+    banner().click();
+  } else {
+    const openModal = () => {
+      (find(`${ITAU_BANNER_PREFIX}-manage-cookies-link`) ?? reopenButton())?.click();
+      return waitUntil(() => find(`${ITAU_MODAL_SELECTOR} input[type="checkbox"]`), 4000);
+    };
+    if (!(await openModal())) return false;
+    if (socialLeftOn()) {
+      modalButton('button.ids-main-button--secondary')?.click();
+      if (!(await waitUntil(() => !find(ITAU_MODAL_SELECTOR) && !socialLeftOn(), 4000))) return giveUp();
+      if (values.some(Boolean) && !(await openModal())) return false;
+    }
+  }
+  const modal = find(ITAU_MODAL_SELECTOR);
+  if (modal) {
+    for (const input of modal.querySelectorAll('input[type="checkbox"]')) {
+      if (input.disabled) continue;
+      const group = input.getAttribute('formcontrolname');
+      const desired = group === 'C0003' ? wanted.functional
+        : group === 'C0004' || group === 'C0005' ? wanted.advertising
+        : group === 'C0002' ? wanted.analytics
+        : acceptAll || (custom && prefs.uncategorized === 'accept');
+      if (input.checked !== desired) input.click();
+      if (input.checked !== desired) return giveUp();
+    }
+    const save = modalButton('button.ids-main-button:not(.ids-main-button--secondary)');
+    if (!save) return giveUp();
+    save.click();
+  }
+
+  if (!(await waitUntil(() => saved() && !banner() && !find(ITAU_MODAL_SELECTOR), 6000))) return giveUp();
+  const mode = acceptAll ? 'accept_all' : custom ? 'custom' : 'reject_all';
+  await reportAction(
+    siteOverrides.alwaysAccept ? 'site_override:accept_all' : `site_specific:itau:${mode}`,
+    prefs.globalPreference,
+  );
+  return true;
 }
 
 async function handleLeMonde(prefs, siteOverrides) {
@@ -4716,16 +4976,22 @@ function trackFTOutcome(prefs) {
   if (window.__emcFTTrackerAttached) return;
   window.__emcFTTrackerAttached = true;
 
-  const baseline = readFTConsentSnapshot();
+  // Baseline is taken when FT's consent frame first shows, not at document
+  // start: FT writes its own default FTConsent for US visitors on every first
+  // load, and counting that as a user choice reported an action for nothing.
+  let baseline = null;
   let sawVisibleBanner = false;
   const started = Date.now();
   const timeoutMs = 20000;
 
   const tick = async () => {
     const visible = hasVisibleFTConsentFrame();
-    if (visible) sawVisibleBanner = true;
+    if (visible && !sawVisibleBanner) {
+      sawVisibleBanner = true;
+      baseline = readFTConsentSnapshot();
+    }
 
-    if (ftConsentChanged(baseline) || (sawVisibleBanner && !visible)) {
+    if (sawVisibleBanner && (ftConsentChanged(baseline) || !visible)) {
       stop();
       await reportAction(
         prefs.globalPreference === 'accept_all' ? 'sourcepoint:ft:accept_all' : 'sourcepoint:ft:reject_all',
@@ -5080,6 +5346,14 @@ async function reportAction(method, preference, { noRejectAvailable } = {}) {
   // clicking) must always be allowed to report the action it actually completed —
   // only a load that hasn't taken a slot gets turned away once the ceiling is full.
   const actionSignature = currentRunSignature ?? preference;
+  // One page load is one action. Several handlers can each finish the same page's
+  // choice (volvocars.com via VPN, 2026-12-14: the MAIN-world OneTrust resync/ccpa
+  // result and the DOM handler dismissing a late banner both reported). The marker
+  // is only set below by a real report and is scoped to this document, so a site
+  // that reloads after saving still reports once on each load.
+  if (wasHandledForCurrentPage(actionSignature)) {
+    return { ok: true, deduped: true };
+  }
   if (hasExhaustedConsentReports(actionSignature)) {
     return { ok: true, repeatCeilingReached: true };
   }
@@ -5386,9 +5660,13 @@ function isFlowCoolingDown(scope) {
 function shouldRetryOneTrustAfterReload(signature) {
   const navigationEntry = performance.getEntriesByType?.('navigation')?.[0];
   if (navigationEntry?.type !== 'reload') return false;
-  if (!ONETRUST_RELOAD_RETRY_SELECTORS.some((selector) => isVisible(document.querySelector(selector)))) {
-    return false;
-  }
+  // Most pages lack at least one of these (cwtv.com has no banner element), and
+  // isVisible() throws on null, which used to abort bootstrap.
+  const hasVisibleOneTrustSurface = ONETRUST_RELOAD_RETRY_SELECTORS.some((selector) => {
+    const el = document.querySelector(selector);
+    return Boolean(el) && isVisible(el);
+  });
+  if (!hasVisibleOneTrustSurface) return false;
   try {
     const key = reloadRetryKey(signature);
     if (sessionStorage.getItem(key) === '1') return false;

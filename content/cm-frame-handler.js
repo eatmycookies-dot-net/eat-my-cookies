@@ -112,9 +112,13 @@
     '[data-cmp-purpose]',
   ];
 
+  const CM_STRONG_SELECTOR_LIST = CM_STRONG_SELECTORS.join(', ');
+
   function hasStrongConsentManagerSignals() {
     if (Boolean(window.cmpmngr?.eventwrapper)) return true;
-    return CM_STRONG_SELECTORS.some((sel) => deepQuerySelector(sel) !== null);
+    // One combined selector = one document (+ shadow root) walk instead of one per
+    // selector; this runs in every frame on every page.
+    return deepQuerySelector(CM_STRONG_SELECTOR_LIST) !== null;
   }
 
   function isConsentManagerFrame() {
@@ -357,7 +361,10 @@
     try {
       const result = await chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null });
       const payload = result?.[MANUAL_CONSENT_OPEN_KEY];
-      if (!payload?.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
+      // Absent marker is the normal case: return without a storage write. Only a stale
+      // marker that actually exists is removed.
+      if (!payload) return false;
+      if (!payload.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
         await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
         return false;
       }

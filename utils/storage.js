@@ -53,6 +53,19 @@ export async function clearRecentActivity() {
   await setStats(stats);
 }
 
+// Settings → "Clear site history": forget every domain the extension has handled
+// (recent activity, the handled-domain list, the last handled site). The totals
+// (totalActionsCount, sitesHandled) stay, so badges and milestones are unaffected. A site
+// visited again afterwards is counted once more in sitesHandled, an accepted trade-off
+// for not keeping a list of visited domains.
+export async function clearSiteHistory() {
+  const stats = await getStats();
+  stats.recentActivity = [];
+  stats.handledSites = [];
+  stats.lastActionSite = null;
+  await setStats(stats);
+}
+
 export async function getSiteOverrides() {
   const result = await chrome.storage.local.get({ siteOverrides: {} });
   return result.siteOverrides;

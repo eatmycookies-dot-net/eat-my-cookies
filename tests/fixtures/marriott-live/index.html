@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!-- fixture-provenance
+source: https://www.marriott.com/default.mi
+cmp: OneTrust, real SDK loaded from cdn.cookielaw.org (domain script f6f2227d-…-test)
+measured: 2026-09-07
+method: minimal page carrying marriott.com's own OneTrust bootstrap markup; the SDK and publisher config are the real vendor payloads, fetched at run time
+note: the only fixture with a live third-party dependency — see scripts/check-fixture-drift.mjs.
+-->
+<meta charset="utf-8">
+<title>Marriott Bonvoy Hotels | Book Directly &amp; Get Exclusive Rates</title>
+<!-- Loaded exactly as marriott.com does: the REAL OneTrust stub with Marriott's real
+     domain-script id. Everything the stub then pulls in is the real vendor SDK, served
+     from tests/fixtures/marriott-live/vendor/ by tests/marriott-onetrust-modes.js.
+     Keep this tag's src and data-domain-script in sync with VENDOR_FILES/DOMAIN_SCRIPT
+     in that harness. -->
+<script src="https://cdn.cookielaw.org/scripttemplates/otSDKStub.js"
+        type="text/javascript"
+        data-domain-script="f6f2227d-5318-43ca-8e66-30acdeffa99f-test"></script>
+<script type="text/javascript">
+function OptanonWrapper() {
+  window.__otWrapperCalls = (window.__otWrapperCalls || 0) + 1;
+}
+</script>
+</head>
+<body>
+<header><a id="site-logo" href="/default.mi">MARRIOTT BONVOY</a></header>
+<h1>Your Next Trip Starts Here</h1>
+<footer>
+  <!-- Marriott's own footer opener markup. Its Adobe Launch rule restyles `#teconsent a`
+       into the `#ot-sdk-btn` link; both are present here so either selector resolves. -->
+  <div id="teconsent"></div>
+  <a id="ot-sdk-btn" class="ot-sdk-show-settings" tabindex="0" role="link"
+     href="javascript:void(0)">Tracking Preferences</a>
+</footer>
+</body>
+</html>

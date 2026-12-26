@@ -77,3 +77,45 @@ jobs:
         run: npm run test:e2e -- --vpn
         env:
           CI: 'true'
+
+      # Runs here rather than on a GitHub-hosted runner on purpose: this suite loads the
+      # REAL OneTrust SDK, and OneTrust selects its ruleset by geolocation. A runner in
+      # another region can resolve a different ruleset and produce a different consent
+      # shape, which would read as a failure rather than as the geo difference it is.
+      # Keeping it on your machine makes the result comparable to your manual checks.
+      - name: Marriott preference matrix (real OneTrust SDK)
+        run: npm run test:e2e:marriott
+        env:
+          CI: 'true'
+
+  fixture-drift:
+    name: Fixture drift (vendor payloads)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      # The vendor cache is gitignored, so populate it first; the suite downloads the real
+      # OneTrust SDK and the publisher's config on demand.
+      - name: Populate the vendor cache
+        run: npm run test:e2e:marriott
+        continue-on-error: true
+        env:
+          CI: 'true'
+
+      # --strict so genuine third-party drift is visible as a failed weekly run. This is
+      # the signal that caught a stale pinned ruleset UUID: OneTrust had moved on, the
+      # fetch 404'd, the SDK threw, and every mode failed with an empty cookie.
+      - name: Compare cached vendor payloads against the CDN
+        run: npm run check:fixture-drift -- --strict

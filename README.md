@@ -24,6 +24,7 @@ It runs locally in the browser, applies the preference you choose, keeps a runni
 - Keeps OneTrust settings links usable after handling: when you open a publisher's footer privacy center to review choices, the extension preserves the saved group-id state but does not dismiss or re-apply the modal.
 - Saves your choice with the site rather than just dismissing its banner: on OneTrust sites the extension records that a decision was made and, on later pages, checks what the site has already stored before doing anything — so a site you have answered once is left alone as you keep browsing instead of being re-answered (and re-counted) on every page.
 - Site exceptions let you disable the extension on individual domains or always accept on specific sites.
+- Removing a site exception (or using "Clear exceptions") clears that site's cookies and site storage, so the choice the exception left behind is erased and your current preference is applied on the next visit. This also signs you out of that site. It happens once, when you remove the exception, not on later visits.
 - Popup and context-menu UI now support autodetected language with an optional manual override.
 - Offers an optional, honest Chrome Web Store review prompt only after the extension has been useful over time, with permanent review links in the popup and settings.
 - Packages cleanly for local loading and Chrome Web Store submission.
@@ -164,6 +165,8 @@ Those are not always the same thing, especially for cross-origin iframe CMPs suc
 - No account.
 - No analytics service.
 - Preferences and stats are stored in Chrome extension storage on the user’s machine.
+- "Clear" in the popup's Recent section empties only the recent-activity list.
+- Settings → "Clear site history" also removes the list of domains the extension has handled. Only the totals (prompts handled, sites handled) are kept, so badges and milestones are unaffected.
 - The review prompt is decided locally from on-device activity. It is shown only after a recent successful streak (at least 12 handled prompts across 3 sites, after 3 days), is limited to one prompt per activity range, and never requires a rating or sends usage data anywhere.
 
 ## Local Development

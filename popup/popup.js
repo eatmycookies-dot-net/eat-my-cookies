@@ -639,6 +639,11 @@ function bindSettingsPanel(settings, currentDomain) {
     window.location.reload();
   });
 
+  document.getElementById('clear-site-history-btn').addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'CLEAR_SITE_HISTORY' });
+    renderActivity([]);
+  });
+
   document.getElementById('clear-overrides-btn').addEventListener('click', async () => {
     await chrome.runtime.sendMessage({ type: 'CLEAR_ALL_SITE_OVERRIDES' });
     renderSiteOverrides({});

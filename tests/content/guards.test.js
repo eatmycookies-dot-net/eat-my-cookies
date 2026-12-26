@@ -1525,7 +1525,7 @@ describe('cmp-api-handler.js — guardian sourcepoint api path', () => {
   it('treats _BG privacy-choice groups as CCPA controls before label-based category mapping', () => {
     expect(source).toContain('// Privacy-choice `_BG` groups are semantic opt-out controls even when the');
     const ccpaIdx = source.indexOf('if (isOneTrustCcpaEntry(entry)) {');
-    const targetingIdx = source.indexOf('/targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)');
+    const targetingIdx = source.indexOf('switch (oneTrustCategoryKind(entry)) {');
     expect(ccpaIdx).toBeGreaterThan(-1);
     expect(targetingIdx).toBeGreaterThan(ccpaIdx);
   });
@@ -1676,7 +1676,8 @@ describe('cmp-api-handler.js — Fides support (live-verified 2026-08-09)', () =
     // (#fides-banner-container) plus a separate modal (#fides-modal), and only
     // Fides' own banner click handlers resolve banner visibility — the notice
     // API is a completely separate concern.
-    expect(source).toContain('if (hasFidesTcfBanner()) {');
+    // TCF banners always click; a non-TCF banner only clicks for plain reject/accept (lush.com, 2026-12-14).
+    expect(source).toContain('if (hasFidesTcfBanner() && (isFidesTcfSite() || !wantsExactNotices)) {');
     expect(source).toContain('return await handleFidesTcfBanner(prefs);');
     expect(source).toContain("function hasFidesTcfBanner() {");
     expect(source).toContain("return !!document.querySelector('#fides-banner-container, #fides-modal');");
@@ -2038,7 +2039,7 @@ describe('dom-handler.js — BBC onetrust save guard', () => {
   it('treats DOM _BG privacy-choice groups as CCPA controls before label-based category mapping', () => {
     expect(source).toContain('// Privacy-choice `_BG` groups are semantic opt-out controls even when the');
     const ccpaIdx = source.indexOf('if (isOneTrustCcpaEntry(entry)) {');
-    const targetingIdx = source.indexOf('/targeting|advertising|marketing|social media|sale of personal data|share of personal data/i.test(text)');
+    const targetingIdx = source.indexOf('switch (oneTrustCategoryKind(entry)) {');
     expect(ccpaIdx).toBeGreaterThan(-1);
     expect(targetingIdx).toBeGreaterThan(ccpaIdx);
   });
@@ -2342,7 +2343,7 @@ describe('frame handlers — temporary skip guards', () => {
     expect(mainSource.indexOf('if (!force && await isManualConsentOpenSuppressed())')).toBeLessThan(mainSource.indexOf('scheduleShopifyWatch(prefs);'));
     expect(spSource).toContain('if (await isManualConsentOpenSuppressed(site)) return;');
     expect(cmSource).toContain('if (await isManualConsentOpenSuppressed(topSite)) return;');
-    expect(appConsentSource).toContain('if (await isManualConsentOpenSuppressed(referrerHost())) return;');
+    expect(appConsentSource).toContain('if (await isManualConsentOpenSuppressed(referrerHost())) return null;');
     expect(cmSource).toContain('if (!suppressed) chrome.runtime.sendMessage');
   });
 
@@ -2840,5 +2841,444 @@ describe('tcf-interceptor.js — guardian hostname: __tcfapi NOT defined', () =>
 
     expect(responsePayload?.__tcfapiReturn?.callId).toBe(42);
     expect(responsePayload?.__tcfapiReturn?.success).toBe(true);
+  });
+});
+
+describe('watcher / frame-handler performance guards', () => {
+  const mainSource = readSource('content/main.js');
+  const workerSource = readSource('background/service-worker.js');
+
+  it('post-bootstrap watchers coalesce mutations and narrow attribute observation', () => {
+    const coalesced = mainSource.match(/new MutationObserver\(coalesceWatchCallback\(/g) ?? [];
+    expect(coalesced.length).toBeGreaterThanOrEqual(4);
+    const filtered = mainSource.match(/attributeFilter: WATCH_ATTRIBUTE_FILTER/g) ?? [];
+    expect(filtered.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('late/Osano/Shopify watchers claim the running guard before the first await', () => {
+    for (const fn of ['scheduleShopifyWatch', 'scheduleOsanoWatch', 'scheduleLateDomWatch']) {
+      const body = mainSource.slice(mainSource.indexOf(`function ${fn}(`));
+      const tryHandle = body.slice(body.indexOf('const tryHandle = async () => {'), body.indexOf('const tryHandleOnce'));
+      expect(tryHandle.indexOf('running = true;')).toBeGreaterThan(-1);
+      expect(tryHandle.indexOf('running = true;')).toBeLessThan(tryHandle.indexOf('await '));
+    }
+  });
+
+  it('manual-consent check does not write storage when no marker exists', () => {
+    const fn = mainSource.slice(mainSource.indexOf('async function isManualConsentOpenSuppressed('));
+    expect(fn).toContain('const payload = await readManualConsentMarker();\n    if (!payload) return false;');
+    expect(mainSource).toContain('chrome.storage.onChanged.addListener');
+    for (const rel of ['content/sp-frame-handler.js', 'content/cm-frame-handler.js', 'content/appconsent-frame-handler.js']) {
+      expect(readSource(rel)).toContain('if (!payload) return false;');
+    }
+  });
+
+  it('context menu state ignores background tabs', () => {
+    expect(workerSource).toContain('if (!tab?.active) return;');
+  });
+
+  it('stats/override mutating messages are serialized', () => {
+    for (const call of [
+      'serializeStorageMutation(() => handleActionFired(message, sender))',
+      'serializeStorageMutation(() => setSiteDisabled(message.domain, Boolean(message.disabled)))',
+      'serializeStorageMutation(() => removeSiteOverrideAndData(message.domain))',
+      'serializeStorageMutation(() => clearAllSiteOverridesAndData())',
+    ]) {
+      expect(workerSource).toContain(call);
+    }
+  });
+});
+
+describe('main.js — 20 Minutes consent-or-pay classification (live-verified 2026-12-13)', () => {
+  const source = readSource('content/main.js');
+
+  it('routes 20minutes.fr through ACCEPT_OR_WARN_SITES, keyed on the paid-refusal wording', () => {
+    // Any refusal on 20minutes.fr (notice button or a correct Didomi API reject)
+    // redirects to the subscription page and the notice returns on the next
+    // visit, so auto-rejecting repeated until the loop breaker auto-disabled
+    // the extension. Detection must key on the paid-refusal text so a future
+    // free reject falls back to the generic Didomi path.
+    expect(source).toContain("'www.20minutes.fr': {");
+    expect(source).toContain(`detectSelectors: ["text:refuser et s'abonner", 'text:refuser et s’abonner'],`);
+    expect(source).toContain("acceptSelectors: ['#didomi-notice-agree-button', 'text:accepter et fermer'],");
+  });
+
+  it('waits long enough for the late Didomi notice before falling through to the generic reject', () => {
+    expect(source).toContain('detectTimeoutMs: 10000,');
+    expect(source).toContain('await waitForSiteSelectors(config.detectSelectors, config.detectTimeoutMs ?? 4000);');
+  });
+});
+
+describe('Shopify — one consent flow per page (ceespronkstore.com, 2026-12-13)', () => {
+  const mainSource = readSource('content/main.js');
+  const domSource = readSource('content/dom-handler.js');
+
+  it('both Shopify handlers take the same lock before acting', () => {
+    // handleShopifyBanner (main.js) and executeShopifyFlow (dom-handler.js) raced on the
+    // same preferences dialog: Save was clicked three times and the action recorded twice.
+    expect(domSource).toContain("const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';");
+    expect(domSource).toMatch(/async function executeShopifyFlow\(cmp, prefs\) \{[\s\S]*?const token = claimShopifyFlow\(\);\s*if \(!token\) return false;[\s\S]*?finally \{\s*releaseShopifyFlow\(token\);/);
+    expect(mainSource).toMatch(/async function handleShopifyBanner\(prefs\) \{[\s\S]*?const token = claimShopifyFlow\(\);\s*if \(!token\) return false;[\s\S]*?finally \{\s*releaseShopifyFlow\(token\);/);
+  });
+});
+
+describe('Shopify — MAIN-world handler shares the lock', () => {
+  const domSource = readSource('content/dom-handler.js');
+  const apiSource = readSource('content/cmp-api-handler.js');
+
+  it('uses the same DOM attribute as the isolated world', () => {
+    // The MAIN-world privacyBanner handler also clicked Decline, so a reject was
+    // recorded as both dom:shopify and cmp_api:Shopify.
+    const attr = "const SHOPIFY_FLOW_LOCK_ATTR = 'data-emc-shopify-flow';";
+    expect(domSource).toContain(attr);
+    expect(apiSource).toContain(attr);
+    expect(apiSource).toMatch(/privacyBanner: async \(w, prefs\) => \{[\s\S]*?const token = claimShopifyFlowLock\(\);\s*if \(!token\) return false;/);
+    expect(apiSource).toContain('.finally(() => releaseShopifyFlowLock(token));');
+  });
+});
+
+describe('OneTrust — recorded-cookie fallback when no preference center is rendered (fellowproducts.com, 2026-12-13)', () => {
+  const domSource = readSource('content/dom-handler.js');
+
+  it('judges the saved cookie only when there are no toggles to read, and only for standard group ids', () => {
+    // fellowproducts.com reloads after saving. On the reloaded page no category rows exist
+    // yet, so the toggle-based check could never pass and the DOM handler reopened the
+    // preference center from the footer link on every load, leaving it open.
+    expect(domSource).toContain('if (!toggles.length) return oneTrustRecordedConsentAlreadySatisfied(prefs);');
+    expect(domSource).toContain('const ONETRUST_STANDARD_GROUP_ID_RE = /^C000[1-5]$/;');
+    // Numeric or vendor ids (marriott.com 1/3/4/6, cnbc.com's numeric groups) cannot be
+    // mapped without labels, so any such group keeps the old "not satisfied" answer.
+    expect(domSource).toContain('if (!ids.every((id) => ONETRUST_STANDARD_GROUP_ID_RE.test(id) || ONETRUST_CCPA_GROUP_ID_RE.test(id))) {');
+    // The same decisiveness rules apply: a site default (no recorded interaction) never counts.
+    expect(domSource).toMatch(/function oneTrustRecordedConsentAlreadySatisfied\(prefs\) \{[\s\S]*?if \(!oneTrustExpectationIsDecisive\(expectedGroups, prefs, preferenceCarryingIds\)\) return false;\s*return oneTrustConsentGroupsStrictMatch\(expectedGroups\);/);
+  });
+});
+
+describe('OneTrust — bulk resync is reported, and fellowproducts.com reloads are guarded (2026-12-13)', () => {
+  const apiSource = readSource('content/cmp-api-handler.js');
+  const mainSource = readSource('content/main.js');
+
+  it('announces the bulk RejectAll/Accept resync the same way as the per-category one', () => {
+    // mlb.com: once the DOM handler stopped re-opening an already-recorded choice, the bulk
+    // resync applied the user's choice and the counter never moved.
+    expect(apiSource).toMatch(/window\.OneTrust\.AllowAll\(\);\s*\}[\s\S]{0,900}?if \(hasVisibleSelector\(ONETRUST_VISIBLE_SELECTORS\)\) return;\s*document\.dispatchEvent\(new CustomEvent\('__emc_handled__', \{\s*detail: \{ method: ONETRUST_RESYNC_METHOD \},/);
+  });
+
+  it('persists the pending report across fellowproducts.com\'s reload-after-save', () => {
+    expect(mainSource).toMatch(/const REJECT_RELOAD_GUARD_HOSTS = new Set\(\[[\s\S]*?'fellowproducts\.com',\s*\]\);/);
+  });
+});
+
+describe('ft.com — US "Do Not Sell" flow (2026-12-14)', () => {
+  const frameSource = readSource('content/sp-frame-handler.js');
+  const mainSource = readSource('content/main.js');
+
+  it('judges FT frame progress against a baseline, not by the default FTConsent merely existing', () => {
+    // FT writes a default FTConsent for every US first visit. Treating its presence as
+    // "saved" made every click return early, leaving the privacy manager open.
+    expect(frameSource).toContain('ftConsentBaseline = readFTFrameConsentSnapshot();');
+    expect(frameSource).not.toContain("if (document.cookie.includes('FTConsent=')) return true;");
+    expect(frameSource).toMatch(/function ftConsentPersisted\(\) \{[\s\S]*?now\.ftConsent !== base\.ftConsent/);
+  });
+
+  it('handles the US privacy manager by clicking the Block/Allow segment, and leaves a matching one alone', () => {
+    expect(frameSource).toContain('if (isFTUsNatPrivacyManagerFrame()) {');
+    // The switch ignores clicks on the button itself; the segment is idempotent.
+    expect(frameSource).toContain("const segment = toggle.querySelector(wantsOptOut ? 'span.off' : 'span.on');");
+    // A switch already in the wanted state means the user reopened it: never auto-save.
+    expect(frameSource).toContain("if (toggle.getAttribute('aria-checked') === desiredChecked) return true;");
+    expect(frameSource).toContain("'button[title=\"Save and Exit\" i]'");
+  });
+
+  it('waits for the relabelled US link and only opens it when the saved choice differs', () => {
+    // Clicking "Manage Cookies" before FT relabels it opens the GDPR manager, which never
+    // records the US opt-out.
+    expect(mainSource).toContain("const region = await waitForFTRegionSignal(usOpenerSelectors, 6000);");
+    expect(mainSource).toContain('if (ftSellOrShareOptedOut() === wantsOptOut) return true;');
+    expect(mainSource).toMatch(/function ftSellOrShareOptedOut\(\) \{[\s\S]*?sellorshareOnsite:off/);
+  });
+
+  it('does not count FT\'s own default cookie as a user action', () => {
+    expect(mainSource).toMatch(/if \(visible && !sawVisibleBanner\) \{\s*sawVisibleBanner = true;\s*baseline = readFTConsentSnapshot\(\);/);
+    expect(mainSource).toContain('if (sawVisibleBanner && (ftConsentChanged(baseline) || !visible)) {');
+  });
+});
+
+describe('2026-12-14 fixes — cwtv.com, lush.com, volvocars.com', () => {
+  const domSource = readSource('content/dom-handler.js');
+  const apiSource = readSource('content/cmp-api-handler.js');
+  const mainSource = readSource('content/main.js');
+
+  it('does not open a OneTrust preference center the DOM flows cannot drive (cwtv.com tab layout)', () => {
+    expect(domSource).toMatch(/if \(oneTrustPreferenceCenterIsUnactionable\(\)\) \{\s*return \{ opened: false, scrollPosition: null \};/);
+    expect(domSource).toMatch(/function oneTrustPreferenceCenterIsUnactionable\(\) \{[\s\S]*?if \(oneTrustCategoryToggles\(\)\.length\) return false;/);
+  });
+
+  it('stops the DOM watcher when the user opens a consent UI themselves', () => {
+    expect(domSource).toMatch(/const checkOnce = async \(\) => \{[\s\S]*?await isManualConsentOpenSuppressed\(\)\) \{\s*done = true;\s*resolve\(null\);/);
+  });
+
+  it('recognises OneTrust reopen hooks on bare elements as manual opens', () => {
+    expect(mainSource).toContain("const ONETRUST_REOPEN_HOOK_SELECTOR = '.ot-sdk-show-settings, #ot-sdk-btn, .optanon-show-settings';");
+    expect(mainSource).toContain('if (target.matches?.(ONETRUST_REOPEN_HOOK_SELECTOR)) return true;');
+  });
+
+  it('reports at most one action per page load and preference signature', () => {
+    expect(mainSource).toMatch(/const actionSignature = currentRunSignature \?\? preference;[\s\S]{0,600}?if \(wasHandledForCurrentPage\(actionSignature\)\) \{\s*return \{ ok: true, deduped: true \};/);
+  });
+
+  it('saves exact Fides notices and then ends the banner through its own Save', () => {
+    expect(apiSource).toContain('const FIDES_ADVERTISING_RE = /adverti|marketing|');
+    expect(apiSource).toContain('await closeFidesBannerAfterApiConsent(3000);');
+    expect(apiSource).toMatch(/nativeClick\(FIDES_BANNER_MANAGE_PREFERENCES_SEL\)[\s\S]*?nativeClick\('#fides-modal \.fides-save-button'\)/);
+  });
+
+  it('handles the Securiti opt-in cc-window only when it is the opt-in variant (tim.com.br)', () => {
+    expect(domSource).toContain("const SECURITI_OPT_IN_BANNER = '.cc-window.cc-type-opt-in';");
+    expect(domSource).toMatch(/async function executeSecuritiOptInBannerFlow\(cmp, prefs\) \{\s*if \(!hasVisibleSelector\(\[SECURITI_OPT_IN_BANNER\]\)\) return false;/);
+    expect(domSource).toMatch(/if \(cmp\.id === 'privacytoolsbanner'\) \{\s*const securitiResult = await executeSecuritiOptInBannerFlow\(cmp, prefs\);/);
+    expect(domSource).toContain("clickFirstVisible(['.cmp-modal .cmp-save-btn'])");
+  });
+});
+
+describe('main.js — shouldRetryOneTrustAfterReload survives missing elements (cwtv.com, 2026-12-25)', () => {
+  const source = readSource('content/main.js');
+  const pick = (re) => source.match(re)[0];
+  const code = [
+    pick(/const ONETRUST_RELOAD_RETRY_SELECTORS = \[[\s\S]*?\n\];/),
+    pick(/function isVisible\(el\) \{[\s\S]*?\n\}/),
+    pick(/function shouldRetryOneTrustAfterReload\(signature\) \{[\s\S]*?\n\}/),
+  ].join('\n');
+
+  function run(sizes) {
+    const store = new Map();
+    const context = vm.createContext({
+      performance: { getEntriesByType: () => [{ type: 'reload' }] },
+      document: {
+        querySelector: (selector) => (selector in sizes
+          ? { getBoundingClientRect: () => ({ width: sizes[selector], height: sizes[selector] }) }
+          : null),
+      },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+      sessionStorage: {
+        getItem: (key) => store.get(key) ?? null,
+        setItem: (key, value) => store.set(key, value),
+      },
+      reloadRetryKey: (signature) => signature,
+    });
+    vm.runInContext(code, context);
+    return () => vm.runInContext("shouldRetryOneTrustAfterReload('sig')", context);
+  }
+
+  it('returns false when no OneTrust element exists', () => {
+    expect(run({})()).toBe(false);
+  });
+
+  it('returns false when the only OneTrust element is hidden', () => {
+    expect(run({ '#onetrust-pc-sdk': 0 })()).toBe(false);
+  });
+
+  it('retries once when the preference center is open but there is no banner element', () => {
+    const shouldRetry = run({ '#onetrust-pc-sdk': 100 });
+    expect(shouldRetry()).toBe(true);
+    expect(shouldRetry()).toBe(false);
+  });
+});
+
+describe('itau.com.br — own shadow-DOM banner over hidden OneTrust (2026-12-25)', () => {
+  const mainSource = readSource('content/main.js');
+  const apiSource = readSource('content/cmp-api-handler.js');
+  const flow = mainSource.match(/async function handleItau\(prefs, siteOverrides\) \{[\s\S]*?\n\}/)[0];
+
+  it('has a single owner: host-gated flow, with OneTrust blocked in every mode', () => {
+    expect(mainSource).toMatch(/if \(site === 'www\.itau\.com\.br'\) \{\s*return handleItau\(prefs, siteOverrides\);/);
+    expect(apiSource).toMatch(/'www\.itau\.com\.br': \{\s*reject_all: \['OneTrust'\],\s*custom: \['OneTrust'\],\s*accept_all: \['OneTrust'\],/);
+  });
+
+  // Fake of the site's component: a banner, and a dialog without a social-media switch.
+  async function run(prefs, saved = null, saveWorks = true) {
+    const groups = { C0001: true, C0002: false, C0003: false, C0004: false, C0005: false, ...saved };
+    const state = { banner: !saved, modal: null, reports: [] };
+    const document = { cookie: saved ? 'OptanonAlertBoxClosed=x' : '' };
+    const commit = (next) => {
+      Object.assign(groups, next);
+      document.cookie = 'OptanonAlertBoxClosed=x';
+      state.banner = false;
+      state.modal = null;
+    };
+    const all = (on) => ({ C0002: on, C0003: on, C0004: on, C0005: on });
+    const openModal = () => {
+      // No text anywhere: that is what the site renders when its translations fail to load.
+      const inputs = ['C0003', 'C0004', 'C0002'].map((group) => {
+        const input = { group, disabled: false, checked: groups[group], getAttribute: () => group, click() { input.checked = !input.checked; } };
+        return input;
+      });
+      const buttons = {
+        'button.ids-main-button--secondary': { click: () => commit(all(false)) },
+        'button.ids-main-button:not(.ids-main-button--secondary)': saveWorks
+          ? { click: () => commit(Object.fromEntries(inputs.map((x) => [x.group, x.checked]))) } : null,
+        'button.ids-icon-button': { click: () => { state.modal = null; } },
+      };
+      state.modal = { querySelectorAll: () => inputs, querySelector: (selector) => buttons[selector] };
+    };
+    const shadowRoot = {
+      querySelector(selector) {
+        if (selector.includes('input[type')) return state.modal ? {} : null;
+        if (selector === 'section.cookie-consent-modal') return state.modal;
+        if (selector === 'button.fab-button') return state.banner ? null : { click: openModal };
+        if (!state.banner) return null;
+        if (selector.includes('reject')) return { click: () => commit(all(false)) };
+        if (selector.includes('accept')) return { click: () => commit(all(true)) };
+        return { click: openModal };
+      },
+    };
+    document.querySelector = () => ({ shadowRoot });
+    const context = vm.createContext({
+      document, prefs, setTimeout, CSS: { escape: (x) => x }, isVisible: () => true,
+      reportAction: async (method) => { state.reports.push(method); },
+      evaluateOneTrustConsentGroups: (expected) => (
+        Object.entries(expected).every(([id, on]) => groups[id] === on) ? 'match' : 'mismatch'),
+    });
+    vm.runInContext(`${mainSource.match(/const ITAU_BANNER_PREFIX[^\n]*\nconst ITAU_MODAL_SELECTOR[^\n]*/)[0]}\n${flow}`, context);
+    const handled = await vm.runInContext('handleItau(prefs, {})', context);
+    const on = Object.keys(groups).filter((id) => groups[id] && id !== 'C0001').join(',');
+    return { handled, on, reports: state.reports, ...(saveWorks ? {} : { dialogOpen: Boolean(state.modal) }) };
+  }
+
+  const custom = { globalPreference: 'custom', functional: true, analytics: false, advertising: true, ccpaDoNotSell: true, uncategorized: 'accept' };
+
+  it('saves the exact profile in each mode', async () => {
+    expect(await run({ globalPreference: 'reject_all' })).toEqual({ handled: true, on: '', reports: ['site_specific:itau:reject_all'] });
+    expect(await run({ globalPreference: 'accept_all', ccpaDoNotSell: false })).toEqual({ handled: true, on: 'C0002,C0003,C0004,C0005', reports: ['site_specific:itau:accept_all'] });
+    expect(await run({ globalPreference: 'accept_all', ccpaDoNotSell: true })).toEqual({ handled: true, on: 'C0002,C0003', reports: ['site_specific:itau:accept_all'] });
+    expect(await run(custom)).toEqual({ handled: true, on: 'C0003', reports: ['site_specific:itau:custom'] });
+  });
+
+  it('closes the dialog and reports nothing when it cannot save', async () => {
+    expect(await run(custom, null, false)).toEqual({ handled: false, on: '', reports: [], dialogOpen: false });
+  });
+
+  it('leaves a matching saved choice alone', async () => {
+    expect(await run(custom, { C0003: true })).toEqual({ handled: true, on: 'C0003', reports: [] });
+  });
+
+  it('clears social media when switching away from accept-all', async () => {
+    const accepted = { C0002: true, C0003: true, C0004: true, C0005: true };
+    expect((await run({ globalPreference: 'reject_all' }, accepted)).on).toBe('');
+    expect((await run(custom, accepted)).on).toBe('C0003');
+  });
+});
+
+describe('OneTrust category matching — id, then label, then description (2026-12-25)', () => {
+  function matcher(file) {
+    const source = readSource(file);
+    const pick = (re) => source.match(re)[0];
+    const fn = (name) => pick(new RegExp(`( *)function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\1\\}`));
+    const code = [
+      ...['ONETRUST_CCPA_TEXT_RE', 'ONETRUST_CCPA_GROUP_ID_RE', 'ONETRUST_NECESSARY_RE', 'ONETRUST_ADVERTISING_RE', 'ONETRUST_ANALYTICS_RE', 'ONETRUST_FUNCTIONAL_RE']
+        .map((name) => pick(new RegExp(`const ${name} = .*;`))),
+      pick(/const ONETRUST_STANDARD_CATEGORY_KINDS = \{[\s\S]*?\};/),
+      fn('isOneTrustCcpaEntry'), fn('oneTrustCategoryKind'), fn('desiredOneTrustEntryState'),
+    ].join('\n');
+    const context = vm.createContext({});
+    vm.runInContext(code, context);
+    return (entry, prefs) => {
+      Object.assign(context, { entry, prefs });
+      return vm.runInContext('desiredOneTrustEntryState(entry, prefs)', context);
+    };
+  }
+  // Uncategorized = accept is the dangerous setting: anything unrecognized gets accepted.
+  const base = { functional: false, analytics: false, advertising: false, ccpaDoNotSell: false, uncategorized: 'accept' };
+  const only = (key) => ({ ...base, [key]: true, uncategorized: 'reject' });
+  const row = (label, id = '7') => ({ id, label, text: label });
+
+  for (const file of ['content/dom-handler.js', 'content/cmp-api-handler.js']) {
+    describe(file, () => {
+      const desired = matcher(file);
+
+      it('never accepts an advertising category through "uncategorized", in any banner language', () => {
+        for (const label of ['Marketing Cookies', 'Werbe-Cookies', 'Social-Media-Cookies, Werbung', 'Cookies de publicité ciblée', 'Cookies publicitaires', 'Cookies de réseaux sociaux', 'Cookies de publicidad', 'Cookies dirigidas', 'Cookies de publicidade', 'Cookies das redes sociais', 'Cookie pubblicitari', 'Cookie di profilazione', 'Advertentiecookies']) {
+          expect([label, desired(row(label), base)]).toEqual([label, false]);
+          expect([label, desired(row(label), only('advertising'))]).toEqual([label, true]);
+        }
+      });
+
+      it('maps analytics and functional labels to their own preference', () => {
+        for (const label of ['Leistungs-Cookies', 'Cookies de rendimiento', 'Cookies de desempenho', 'Cookies Analíticos', 'Cookies analytiques', 'Analyse-Cookies', 'Performance Cookies']) {
+          expect([label, desired(row(label), only('analytics'))]).toEqual([label, true]);
+        }
+        for (const label of ['Funktionale Cookies', 'Cookies de fonctionnalité', 'Cookies funcionales', 'Cookies de funcionalidade', 'Cookie funzionali', 'Functional Cookies']) {
+          expect([label, desired(row(label), only('functional'))]).toEqual([label, true]);
+        }
+      });
+
+      it('does not let the description override the id or the label', () => {
+        const text = 'Targeting Cookies. They remember your preferences, improve functionality and are not strictly necessary.';
+        for (const id of ['C0004', '4']) {
+          expect(desired({ id, label: 'Targeting Cookies', text }, only('functional'))).toBe(false);
+        }
+        expect(desired({ id: '9', label: 'Non-essential cookies', text: 'Non-essential cookies' }, only('functional'))).toBe(false);
+      });
+
+      it('keeps privacy-choice _BG groups on the do-not-sell preference, ahead of any label', () => {
+        const entry = { id: 'SSPD_BG', label: 'Targeting', text: 'Targeting' };
+        expect(desired(entry, { ...only('advertising'), ccpaDoNotSell: true })).toBe(false);
+        expect(desired(entry, base)).toBe(true);
+      });
+
+      it('leaves locked categories on and falls back to the row text without a label', () => {
+        expect(desired({ id: '1', label: 'Essential', text: 'Essential Always Active' }, only('functional'))).toBe(true);
+        expect(desired({ id: '4', text: 'Targeting cookies' }, base)).toBe(false);
+      });
+    });
+  }
+});
+
+describe('Decline controls that must not record consent (2026-12-25)', () => {
+  const source = readSource('content/dom-handler.js');
+
+  it('waits for the Securiti banner to fade in before clicking it', () => {
+    const flow = source.match(/async function executeSecuritiOptInBannerFlow[\s\S]*?\n\}/)[0];
+    expect(flow.indexOf('await waitForSecuritiBannerFade();')).toBeGreaterThan(-1);
+    expect(flow.indexOf('await waitForSecuritiBannerFade();')).toBeLessThan(flow.indexOf('clickFirstVisible'));
+  });
+
+  it('clicks "dismiss" to decline only on Securiti banners', () => {
+    expect(source).toContain("if (document.querySelector('#securitiCmpCookiePrefBtn')) declineSelectors.push(`${SECURITI_OPT_IN_BANNER} .cc-dismiss`);");
+    expect(source).toContain('const declineSelectors = [`${SECURITI_OPT_IN_BANNER} .cc-deny`];');
+  });
+
+  function runComplianz(prefs, { visible = [] } = {}) {
+    const el = (name, extra = {}) => ({ name, visible: visible.includes(name), clicks: 0, ...extra });
+    const inputs = Object.fromEntries(['preferences', 'statistics', 'marketing'].map((name) => [name, el(name, { checked: true })]));
+    const deny = el('deny');
+    const save = el('save');
+    const banner = {
+      visible: true,
+      querySelectorAll: () => [deny, save],
+      querySelector: (selector) => (selector.includes('deny') ? deny
+        : selector.includes('save') ? save
+        : inputs[selector.match(/cmplz-(\w+)$/)[1]]),
+    };
+    const context = vm.createContext({
+      prefs, document: { querySelectorAll: () => [banner] }, isVisible: (x) => x.visible,
+      dispatchNativeClick: (x) => { x.clicks += 1; if ('checked' in x) x.checked = !x.checked; return true; },
+    });
+    const fn = (name) => source.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`))[0];
+    const used = vm.runInContext(`${fn('normalizeImportedFlowPrefs')}\n${fn('applyComplianzAcceptOnlyOptOut')}\napplyComplianzAcceptOnlyOptOut(prefs)`, context);
+    return { used, deny: deny.clicks, save: save.clicks, on: Object.keys(inputs).filter((k) => inputs[k].checked).join(',') };
+  }
+
+  it('declines through the hidden controls of an accept-only Complianz opt-out banner', () => {
+    expect(runComplianz({ globalPreference: 'reject_all' })).toMatchObject({ used: true, deny: 1, save: 0 });
+    expect(runComplianz({ globalPreference: 'custom', functional: true, analytics: false, advertising: true, ccpaDoNotSell: true, uncategorized: 'reject' }))
+      .toEqual({ used: true, deny: 0, save: 1, on: 'preferences' });
+    expect(runComplianz({ globalPreference: 'accept_all', ccpaDoNotSell: true }))
+      .toEqual({ used: true, deny: 0, save: 1, on: 'preferences,statistics' });
+  });
+
+  it('leaves plain accept, and banners with a visible choice, to the normal flow', () => {
+    expect(runComplianz({ globalPreference: 'accept_all', ccpaDoNotSell: false }).used).toBe(false);
+    expect(runComplianz({ globalPreference: 'reject_all' }, { visible: ['deny'] }).used).toBe(false);
   });
 });

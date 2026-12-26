@@ -23,7 +23,8 @@ const CASES = [
       uncategorized: 'accept',
     },
     verify: (state, result) =>
-      result?.method === 'dom:globolgpd' &&
+      result?.method === 'dom:globolgpd:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'continue' &&
       state?.bannerVisible === false,
   },
@@ -39,7 +40,8 @@ const CASES = [
       uncategorized: 'reject',
     },
     verify: (state, result) =>
-      result?.method === 'dom:sbtlgpd' &&
+      result?.method === 'dom:sbtlgpd:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'ok' &&
       state?.bannerVisible === false,
   },
@@ -55,7 +57,8 @@ const CASES = [
       uncategorized: 'reject',
     },
     verify: (state, result) =>
-      result?.method === 'dom:sbtlgpd' &&
+      result?.method === 'dom:sbtlgpd:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'ok' &&
       state?.bannerVisible === false,
   },
@@ -183,7 +186,8 @@ const CASES = [
       uncategorized: 'accept',
     },
     verify: (state, result) =>
-      result?.method === 'dom:netshoescookie' &&
+      result?.method === 'dom:netshoescookie:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'close' &&
       state?.bannerVisible === false,
   },
@@ -199,7 +203,8 @@ const CASES = [
       uncategorized: 'reject',
     },
     verify: (state, result) =>
-      result?.method === 'dom:netshoescookie' &&
+      result?.method === 'dom:netshoescookie:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'close' &&
       state?.bannerVisible === false,
   },
@@ -247,7 +252,8 @@ const CASES = [
       uncategorized: 'accept',
     },
     verify: (state, result) =>
-      result?.method === 'dom:spgovlgpd' &&
+      result?.method === 'dom:spgovlgpd:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'accept' &&
       state?.bannerVisible === false,
   },
@@ -263,7 +269,8 @@ const CASES = [
       uncategorized: 'reject',
     },
     verify: (state, result) =>
-      result?.method === 'dom:spgovlgpd' &&
+      result?.method === 'dom:spgovlgpd:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'accept' &&
       state?.bannerVisible === false,
   },
@@ -279,7 +286,8 @@ const CASES = [
       uncategorized: 'accept',
     },
     verify: (state, result) =>
-      result?.method === 'dom:correioscookie' &&
+      result?.method === 'dom:correioscookie:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'accept' &&
       state?.bannerVisible === false,
   },
@@ -295,7 +303,8 @@ const CASES = [
       uncategorized: 'reject',
     },
     verify: (state, result) =>
-      result?.method === 'dom:correioscookie' &&
+      result?.method === 'dom:correioscookie:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'accept' &&
       state?.bannerVisible === false,
   },
@@ -514,7 +523,8 @@ const CASES = [
       uncategorized: 'accept',
     },
     verify: (state, result) =>
-      result?.method === 'dom:radiocanadacookie' &&
+      result?.method === 'dom:radiocanadacookie:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'accept' &&
       state?.bannerVisible === false,
   },
@@ -530,7 +540,8 @@ const CASES = [
       uncategorized: 'reject',
     },
     verify: (state, result) =>
-      result?.method === 'dom:radiocanadacookie' &&
+      result?.method === 'dom:radiocanadacookie:accepted_notice' &&
+      result?.noticeOnly === true &&
       state?.action === 'accept' &&
       state?.bannerVisible === false,
   },

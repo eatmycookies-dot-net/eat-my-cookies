@@ -1112,6 +1112,16 @@
 
   async function handleFTFrame(settings, site) {
     const accept = effectiveAccept(settings);
+    // FT writes its own default FTConsent cookie for US visitors before any
+    // choice is made (confirmed live 2026-12-14, no banner shown). Judge
+    // progress by a change from what was stored when this frame started, not
+    // by the cookie merely existing, or every click is skipped and the
+    // privacy manager the US opener brought up is left open.
+    ftConsentBaseline = readFTFrameConsentSnapshot();
+
+    if (isFTUsNatPrivacyManagerFrame()) {
+      return handleFTUsNatPrivacyManager(settings, site);
+    }
 
     if (accept) {
       if (await clickFTAction(isFTPrivacyManagerFrame() ? FT_PM_ACCEPT : FT_NOTICE_ACCEPT, 3000, 150)) {
@@ -1131,6 +1141,64 @@
       return true;
     }
     return false;
+  }
+
+  // FT's US "Do Not Sell or Share" manager (consent-manager.ft.com/us_pm/) has a
+  // single Block/Allow switch — aria-checked="true" means Allow — and a
+  // "Save and Exit" button; none of the GDPR manager's controls exist there.
+  function isFTUsNatPrivacyManagerFrame() {
+    return /\/us_pm\//.test(window.location.pathname) ||
+      document.querySelector('button.pm-toggle[role="switch"]') !== null;
+  }
+
+  async function handleFTUsNatPrivacyManager(settings, site) {
+    const wantsOptOut = effectiveUsNatOptOut(settings);
+    const toggle = await waitForFTUsNatToggle(4000);
+    if (!toggle) return false;
+
+    const desiredChecked = wantsOptOut ? 'false' : 'true';
+    // The page-level opener only opens this manager when the saved choice
+    // differs from the user's, so a switch that already matches means the user
+    // opened it themselves (footer reopen): show it, never auto-save or count.
+    if (toggle.getAttribute('aria-checked') === desiredChecked) return true;
+    {
+      // The switch only reacts to a click on its "Block" (span.off) or "Allow"
+      // (span.on) segment, not on the button itself (confirmed live). Clicking a
+      // segment is idempotent, so dispatchSyntheticClick's double fire is harmless
+      // here, whereas on the bare switch it would toggle twice.
+      const segment = toggle.querySelector(wantsOptOut ? 'span.off' : 'span.on');
+      dispatchSyntheticClick(segment ?? toggle);
+      const flipped = await waitForCondition(() => toggle.getAttribute('aria-checked') === desiredChecked, 1500);
+      if (!flipped) return false;
+    }
+
+    const saveSelectors = [
+      'button[title="Save and Exit" i]',
+      'button[aria-label="Save and Exit" i]',
+      'text:save and exit',
+    ];
+    if (!tryClick(saveSelectors)) return false;
+    await report(site, wantsOptOut ? 'sourcepoint:ft:usnat_opt_out' : 'sourcepoint:ft:usnat_allow', settings.globalPreference);
+    return true;
+  }
+
+  async function waitForFTUsNatToggle(timeoutMs) {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      const toggle = document.querySelector('button.pm-toggle[role="switch"]');
+      if (toggle && isVisible(toggle)) return toggle;
+      await sleep(150);
+    }
+    return null;
+  }
+
+  async function waitForCondition(check, timeoutMs) {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      if (check()) return true;
+      await sleep(100);
+    }
+    return check();
   }
 
   function isFTPrivacyManagerFrame() {
@@ -1277,21 +1345,33 @@
     return false;
   }
 
-  function ftConsentPersisted() {
+  let ftConsentBaseline = null;
+
+  function readFTFrameConsentSnapshot() {
+    const snapshot = { ftConsent: null, lastFtc: null, marketingOptOut: null };
     try {
-      if (document.cookie.includes('FTConsent=')) return true;
+      const match = document.cookie.split('; ').find((entry) => entry.startsWith('FTConsent='));
+      snapshot.ftConsent = match ? match.slice('FTConsent='.length) : null;
     } catch (_) {}
     try {
-      if (localStorage.getItem('__lastFtc')) return true;
+      snapshot.lastFtc = localStorage.getItem('__lastFtc');
     } catch (_) {}
     try {
       const raw = localStorage.getItem('ft_sp_marketing_optout');
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed?.usnat || parsed?.usca) return true;
+        if (parsed?.usnat || parsed?.usca) snapshot.marketingOptOut = raw;
       }
     } catch (_) {}
-    return false;
+    return snapshot;
+  }
+
+  function ftConsentPersisted() {
+    const now = readFTFrameConsentSnapshot();
+    const base = ftConsentBaseline ?? { ftConsent: null, lastFtc: null, marketingOptOut: null };
+    return (now.ftConsent !== null && now.ftConsent !== base.ftConsent) ||
+      (now.lastFtc !== null && now.lastFtc !== base.lastFtc) ||
+      (now.marketingOptOut !== null && now.marketingOptOut !== base.marketingOptOut);
   }
 
   function ftControlsGone() {
@@ -1508,7 +1588,10 @@
     try {
       const result = await chrome.storage.local.get({ [MANUAL_CONSENT_OPEN_KEY]: null });
       const payload = result?.[MANUAL_CONSENT_OPEN_KEY];
-      if (!payload?.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
+      // Absent marker is the normal case: return without a storage write. Only a stale
+      // marker that actually exists is removed.
+      if (!payload) return false;
+      if (!payload.timestamp || Date.now() - payload.timestamp >= MANUAL_CONSENT_SUPPRESS_MS) {
         await chrome.storage.local.remove(MANUAL_CONSENT_OPEN_KEY);
         return false;
       }

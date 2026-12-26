@@ -3,6 +3,7 @@ import {
   updateSettings,
   getStats,
   clearRecentActivity,
+  clearSiteHistory,
   getSiteOverrides,
   setSiteOverride,
   removeSiteOverride,
@@ -59,6 +60,9 @@ chrome.tabs.onActivated.addListener(async () => {
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  // The Enable/Disable-on-this-site menu items are global, not per tab: a background
+  // tab finishing its load must not overwrite them with its own domain's state.
+  if (!tab?.active) return;
   if (changeInfo.status === 'complete' || changeInfo.url) {
     await refreshContextMenusForTab(tab);
   }
@@ -108,14 +112,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'emc-disable-site') {
     const domain = safeHostname(tab.url);
     if (!domain) return;
-    await setSiteDisabled(domain, true);
+    await serializeStorageMutation(() => setSiteDisabled(domain, true));
     await refreshContextMenusForTab(tab);
     await reloadTab(tab.id);
   }
   if (info.menuItemId === 'emc-enable-site') {
     const domain = safeHostname(tab.url);
     if (!domain) return;
-    await setSiteDisabled(domain, false);
+    await serializeStorageMutation(() => setSiteDisabled(domain, false));
     await refreshContextMenusForTab(tab);
     await reloadTab(tab.id);
   }
@@ -125,10 +129,22 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
+// stats, siteOverrides and unsupportedSites are each one storage object updated with
+// read-modify-write. Concurrent handlers (top frame + iframe reports, two tabs, a popup
+// action racing a report) interleaved those get/set pairs and lost counts or dropped an
+// override. Every handler that mutates them runs through this queue, one at a time.
+// Handlers in the queue must never enqueue (or await) another queued handler.
+let storageMutationQueue = Promise.resolve();
+function serializeStorageMutation(fn) {
+  const run = storageMutationQueue.then(fn, fn);
+  storageMutationQueue = run.catch(() => {});
+  return run;
+}
+
 // Content scripts send this message when they handle a banner
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'ACTION_FIRED') {
-    handleActionFired(message, sender).then(sendResponse);
+    serializeStorageMutation(() => handleActionFired(message, sender)).then(sendResponse);
     return true; // keep channel open for async response
   }
   if (message.type === 'GET_SETTINGS') {
@@ -136,7 +152,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.type === 'CLEAR_RECENT_ACTIVITY') {
-    clearRecentActivity().then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => clearRecentActivity()).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (message.type === 'CLEAR_SITE_HISTORY') {
+    serializeStorageMutation(() => clearSiteHistory()).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === 'GET_SITE_OVERRIDES') {
@@ -156,31 +176,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.type === 'SET_SITE_DISABLED') {
-    setSiteDisabled(message.domain, Boolean(message.disabled)).then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => setSiteDisabled(message.domain, Boolean(message.disabled))).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === 'ADD_HIDDEN_SELECTOR') {
-    addHiddenSelector(message.domain, message.selector).then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => addHiddenSelector(message.domain, message.selector)).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === 'REPORT_UNSUPPORTED_SITE') {
-    reportUnsupportedSite(message, sender).then(sendResponse);
+    serializeStorageMutation(() => reportUnsupportedSite(message, sender)).then(sendResponse);
     return true;
   }
   if (message.type === 'CLEAR_UNSUPPORTED_SITE') {
-    clearUnsupportedSiteAndRefresh(message.domain, sender, message.tabId).then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => clearUnsupportedSiteAndRefresh(message.domain, sender, message.tabId)).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === 'ACCEPT_SITE_AND_RELOAD') {
-    handleAcceptSiteAndReload(message.domain, message.tabId).then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => handleAcceptSiteAndReload(message.domain, message.tabId)).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === 'REMOVE_SITE_OVERRIDE') {
-    removeSiteOverrideAndData(message.domain).then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => removeSiteOverrideAndData(message.domain)).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === 'CLEAR_ALL_SITE_OVERRIDES') {
-    clearAllSiteOverridesAndData().then(() => sendResponse({ ok: true }));
+    serializeStorageMutation(() => clearAllSiteOverridesAndData()).then(() => sendResponse({ ok: true }));
     return true;
   }
 });
@@ -643,6 +663,18 @@ async function clearAllSiteOverridesAndData() {
   ]);
 }
 
+// Intentional and kept on purpose: removing a site exception (or clearing all of them)
+// wipes that site's cookies and storage. An exception leaves consent behind: an "Always
+// accept" exception stores an accept-all choice, and while a site was disabled the user
+// may have answered its banner by hand. If that stored choice survived, the extension
+// would see consent as already recorded and never apply the user's real preference again.
+// Clearing forces the site to ask once more, so the current preference is what gets saved.
+//
+// Known cost: chrome.browsingData cannot target individual cookies, so this also signs the
+// user out of that site. That's accepted because it only happens when the user removes an
+// exception, once per site, not on every visit. Narrower options were weighed and rejected
+// for now: chrome.cookies needs an extra permission, and a page-script reset cannot delete
+// HttpOnly cookies and only runs on the next visit.
 async function clearSiteData(domain) {
   if (!domain || !chrome.browsingData?.remove) return;
 

@@ -191,6 +191,10 @@
   "settingsClearOverrides": {
     "message": "Seiten-Ausnahmen löschen"
   },
+  "settingsClearSiteHistory": {
+    "message": "Website-Verlauf löschen",
+    "description": "Settings button: forget which sites were handled (keeps totals)"
+  },
   "settingsReportBug": {
     "message": "Fehler melden ↗"
   },

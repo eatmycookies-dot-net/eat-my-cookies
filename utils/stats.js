@@ -60,9 +60,17 @@ export async function recordAction({ site, method, preference, noticeOnly = fals
 export async function recordSite(domain) {
   const stats = await getStats();
   const handledSites = new Set(stats.handledSites ?? []);
-  handledSites.add(domain);
+  // sitesHandled is a running counter, not handledSites.length: "Clear site history"
+  // (clearSiteHistory) drops the domain list for privacy but keeps the count, so it must
+  // not shrink here.
+  const count = Math.max(stats.sitesHandled ?? 0, handledSites.size);
+  if (handledSites.has(domain)) {
+    stats.sitesHandled = count;
+  } else {
+    handledSites.add(domain);
+    stats.sitesHandled = count + 1;
+  }
   stats.handledSites = [...handledSites];
-  stats.sitesHandled = stats.handledSites.length;
   await setStats(stats);
 }
 
